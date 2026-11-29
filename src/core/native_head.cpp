@@ -12,6 +12,19 @@
 
 namespace strata::core {
 
+namespace {
+cudaError_t upload(const GgufFile& file, const TensorInfo& tensor, uint64_t bytes, void* dst, std::string& err) {
+    cudaError_t status = cudaSuccess;
+    try {
+        file.visit_tensor(tensor, bytes, [&](const uint8_t* src, uint64_t at, size_t n) {
+            status = cudaMemcpy(static_cast<uint8_t*>(dst) + at, src, n, cudaMemcpyHostToDevice);
+            return status == cudaSuccess;
+        });
+    } catch (const std::exception& e) { err = e.what(); return cudaErrorInvalidValue; }
+    return status;
+}
+}
+
 NativeHead::~NativeHead() {
     if (weights_) strata::kernels::native_q6_k_unpack(weights_);
     if (scratch_) cudaFree(scratch_);
@@ -49,13 +62,13 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         cudaError_t status = cudaMalloc(&weights, bytes);
         if (status == cudaSuccess)
             status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
-        strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
+        if (!gguf.direct_dense()) strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
         if (status == cudaSuccess)
-            status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
+            status = upload(gguf, *tensor, bytes, weights, err);
         if (status != cudaSuccess) {
             if (scratch) cudaFree(scratch);
             if (weights) cudaFree(weights);
-            err = std::string("native head upload: ") + cudaGetErrorString(status);
+            if (err.empty()) err = std::string("native head upload: ") + cudaGetErrorString(status);
             return false;
         }
         weights_ = weights;
@@ -135,7 +148,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             bytes_ = 0;
             return false;
         }
-        strata::platform::advise_willneed(gguf.tensor_data(*t), bytes_);   // copied out of the mapping below
+        if (!gguf.direct_dense()) strata::platform::advise_willneed(gguf.tensor_data(*t), bytes_);
         cudaError_t host_err = cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable);
         if (host_err != cudaSuccess) {
             // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
@@ -145,10 +158,10 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             host_ = nullptr;
             void* d = nullptr;
             if (cudaMalloc(&d, bytes_) != cudaSuccess ||
-                cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+                upload(gguf, *t, bytes_, d, err) != cudaSuccess) {
                 if (d) cudaFree(d);
                 cudaGetLastError();
-                err = "native embedding: cannot pin " + std::to_string(bytes_ >> 20) + " MiB: " +
+                if (err.empty()) err = "native embedding: cannot pin " + std::to_string(bytes_ >> 20) + " MiB: " +
                       cudaGetErrorString(host_err) + ", nor place it in VRAM";
                 return false;
             }
@@ -156,7 +169,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                          (unsigned long long) (bytes_ >> 20));
             dev_ = d;
         } else {
-            std::memcpy(host_, gguf.tensor_data(*t), bytes_);
+            gguf.copy_tensor(*t, bytes_, host_);
             void* d = nullptr;
 #if defined(STRATA_USE_HIP)
             // #325: the Windows HIP stack can refuse the device alias of a mapped allocation (and, when it gives
@@ -167,7 +180,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                 cudaGetLastError();
                 d = nullptr;
                 if (cudaMalloc(&d, bytes_) != cudaSuccess ||
-                    cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaMemcpy(d, host_, bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
                     if (d) cudaFree(d);
                     cudaGetLastError();
                     err = "native embedding: no device alias for the mapped table, and no VRAM to copy it into";

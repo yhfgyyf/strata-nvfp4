@@ -1,5 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/lazy_host_kv.hpp"
+#include "strata/core/paired_slot_tail.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include <cuda_runtime.h>
 
@@ -16,6 +18,10 @@
 
 using namespace strata::core;
 using namespace strata::kernels;
+
+#ifdef STRATA_TEST_CUDA_MOCK
+extern "C" void strata_test_fail_register_after(int count);
+#endif
 
 namespace {
 int checks = 0;
@@ -46,10 +52,10 @@ struct Fixture {
             cuda_check(cudaMalloc(&raw, n)); device.push_back(raw); p = static_cast<T*>(raw);
         }
     }
-    Fixture(int fmt, int mode) {
+    Fixture(int fmt, int mode, int64_t pages = 24, bool lazy = false) {
         auto& st = state;
         st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
-        st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;
+        st.n_pages = pages; st.n_slots = mode ? 4 : st.n_pages;
         st.max_cells = st.n_pages * 4; st.idx_pooled_rows = mode==2 ? 2 : st.max_cells/4+2;
         const size_t per = fmt==kKvQ4 ? kv_q4_bytes_per_head((int)g.head_dim) : g.head_dim*((st.kv_int8 || st.kv_hybrid) ? 1:2);
         const size_t rows = st.max_cells*g.n_head_kv, slot_rows = st.n_slots*4*g.n_head_kv;
@@ -67,7 +73,12 @@ struct Fixture {
         } else if (fmt==kKvInt8) {
             alloc(st.k_q,slot_rows*per); alloc(st.v_q,slot_rows*per);
             alloc(st.k_scale,slot_rows*(g.head_dim/64)*2); alloc(st.v_scale,slot_rows*(g.head_dim/64)*2);
-            if (mode) {
+            if (lazy) {
+                std::string error;
+                st.lazy_host = std::make_shared<LazyHostKv>();
+                check(st.lazy_host->open(st.max_cells, g.n_head_kv, g.head_dim, st.host, error),
+                      "open lazy fixture host pools");
+            } else if (mode) {
                 alloc(st.host.k_q,sizes[0],true); alloc(st.host.v_q,sizes[1],true);
                 alloc(st.host.k_scale,sizes[2],true); alloc(st.host.v_scale,sizes[3],true);
             }
@@ -110,6 +121,85 @@ bool equal(const ConversationKv& a,const ConversationKv& b) {
     return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled;
 }
 
+void lazy_snapshot_cases() {
+    constexpr int64_t tokens = 9001;
+    constexpr int64_t short_tokens = 13;
+    constexpr int64_t cells = (tokens + 3) / 4 * 4;
+    Fixture src(kKvInt8, 1, 3072, true), dst(kKvInt8, 1, 3072, true);
+    std::string error;
+#ifdef STRATA_TEST_CUDA_MOCK
+    {
+        std::array<QsaState, 2> layers;
+        layers[0].lazy_host = src.state.lazy_host;
+        layers[1].lazy_host = dst.state.lazy_host;
+        SessionState session;
+        session.max_cells = src.state.max_cells;
+        session.qsa_alloc = 2;
+        session.qsa_states = layers.data();
+        const auto before = qsa_kv_host_bytes();
+        strata_test_fail_register_after(11);  // first layer finished growth; second layer is partly pinned
+        check(!session_ensure_host_kv(session, 0, tokens, error), "late-layer OOM fails request admission");
+        check(qsa_kv_host_bytes() == before && layers[0].lazy_host->covered() == LazyHostKv::band_cells &&
+              layers[1].lazy_host->covered() == LazyHostKv::band_cells, "OOM rolls back all layers of the session");
+        check(session_ensure_host_kv(session, 0, tokens, error), "retry session admission after OOM");
+    }
+#endif
+    check(qsa_host_ensure(src.state, tokens, error), "commit three source bands");
+    const size_t codes = src.g.n_head_kv * src.g.head_dim;
+    const std::array<size_t, 4> stride{codes, codes, codes / 32, codes / 32};
+    for (size_t part = 0; part < stride.size(); ++part) {
+        auto* bytes = static_cast<uint8_t*>(src.sources[part]);
+        for (size_t j = 0; j < size_t(cells) * stride[part]; ++j)
+            bytes[j] = static_cast<uint8_t>(31 * part + j * 7 + j / 257);
+    }
+    cuda_check(cudaMemset(src.state.idx_pooled, 81, src.sizes[4]));
+    ConversationKv image, small;
+    check(conversation_kv_save(image, src.state, src.g, tokens, true, error), "capture long lazy source");
+    check(conversation_kv_save(small, src.state, src.g, short_tokens, true, error), "capture short lazy source");
+    check(conversation_kv_copy(src.state, dst.state, src.g, tokens, true, error), "copy long lazy slot");
+    check(conversation_kv_copy(src.state,dst.state,src.g,tokens,true,error,SlotCopyPart::mutable_tail) &&
+          conversation_kv_copy(src.state,dst.state,src.g,tokens,true,error,SlotCopyPart::immutable_prefix),
+          "split lazy copy spans registered codes and scales bands at their own byte offsets");
+    uint64_t fingerprint = 0;
+    check(conversation_kv_verify(image, dst.state, dst.g, tokens, true, fingerprint, error),
+          "verify all copied codes, scales and index bytes");
+    SessionKvSource reader;
+    check(conversation_kv_source(reader, dst.state, dst.g, tokens, true, error), "build live lazy disk reader");
+    const std::array<const ConversationBuffer*, 4> buffers{&image.k, &image.v, &image.k_scale, &image.v_scale};
+    for (size_t part = 0; part < stride.size(); ++part) {
+        const size_t offset = size_t(LazyHostKv::band_cells) * stride[part] - 13;
+        std::array<uint8_t, 41> actual{}, expected{};
+        check(reader.read(part, offset, actual.data(), actual.size()) &&
+              buffers[part]->read(expected.data(), offset, expected.size()) && actual == expected,
+              "unaligned disk read crosses a CUDA band");
+    }
+    check(conversation_kv_restore(small, dst.state, dst.g, short_tokens, true, error) &&
+          dst.state.lazy_host->covered() == LazyHostKv::band_cells, "rewind releases copied tail");
+    check(conversation_kv_verify(small, dst.state, dst.g, short_tokens, true, fingerprint, error),
+          "verify rewound codes, scales, index, and resident prefix");
+    uint8_t byte = 0;
+    check(!reader.read(0, size_t(tokens-1) * codes, &byte, 1), "old disk reader detects released extent");
+    check(!conversation_kv_copy(dst.state, src.state, src.g, tokens, true, error),
+          "slot copy refuses a source beyond its registered extent");
+    check(conversation_kv_restore(image, dst.state, dst.g, tokens, true, error), "regrow from long snapshot");
+    check(conversation_kv_verify(image, dst.state, dst.g, tokens, true, fingerprint, error),
+          "restored long snapshot is byte-exact after regrowth");
+    SessionState session;
+    session.max_cells = dst.state.max_cells;
+    session.qsa_states = &dst.state;
+    session.qsa_alloc = 1;
+    ConversationStateSizes sizes;
+    check(conversation_session_sizes(dst.g, session, sizes, error), "running checkpoint dimensions");
+    dst.alloc(dst.state.idx_tail, sizes.tail);
+    dst.alloc(dst.state.idx_dead, sizes.dead);
+    dst.alloc(dst.state.idx_block_pos, sizes.block_pos);
+    ConversationCheckpoint checkpoint;
+    checkpoint.ids.assign(short_tokens, 13);
+    check(conversation_checkpoint_save(checkpoint, session, dst.g, error), "save short running checkpoint");
+    check(conversation_checkpoint_restore(checkpoint, session, dst.g, error) &&
+          dst.state.lazy_host->covered() == LazyHostKv::band_cells, "running-only restore releases discarded bands");
+}
+
 void full_session(int fmt, int mode, int experts) {
     Fixture main(fmt,mode), draft(fmt==3?kKvInt8:fmt,2);
     auto& g=main.g;
@@ -148,6 +238,66 @@ void full_session(int fmt, int mode, int experts) {
     const ConversationView view{ids,images,checkpoints,true};
     SavedConversation a,b,restored;
     check(conversation_snapshot_save(a,view,ss,g,draft.state,err),"capture complete A");
+    {
+        Fixture other(fmt,mode);
+        other.fill(93);
+        SessionState slot = ss;
+        slot.qsa_states = &other.state;
+        other.alloc(slot.gdn_state,sizes.gdn);
+        other.alloc(slot.ple_hist,sizes.ple);
+        other.alloc(other.state.idx_tail,sizes.tail);
+        other.alloc(other.state.idx_dead,sizes.dead);
+        other.alloc(other.state.idx_block_pos,sizes.block_pos);
+        {
+            SessionState scalar;
+            slot.ple_prev[0]=93; slot.ple_prev[1]=99;
+            slot_tail_session_view(scalar,ss,slot);
+            check(scalar.gdn_state==slot.gdn_state && scalar.gdn_state!=ss.gdn_state &&
+                  scalar.qsa_states==slot.qsa_states && scalar.qsa_states!=ss.qsa_states &&
+                  scalar.ple.hist==slot.ple_hist && scalar.ple.hist!=ss.ple_hist &&
+                  scalar.ple.prev==scalar.ple_prev && scalar.ple.prev!=ss.ple_prev &&
+                  scalar.ple.token==&scalar.ple_token && scalar.ple_prev[0]==93 && scalar.ple_prev[1]==99 &&
+                  scalar.ple.table==ss.ple.table && scalar.ple.scratch==ss.ple.scratch,
+                  "solo slot view keeps main reader and scratch, isolates all mutable addresses");
+        }
+        check(conversation_slot_copy(ss,slot,g,ids,nullptr,err),"live slot handoff");
+        check(slot.ple_prev[0]==ids[ids.size()-2] && slot.ple_prev[1]==ids.back(),"slot n-gram history");
+        SavedConversation captured;
+        check(conversation_snapshot_save(captured,view,slot,g,nullptr,err),"capture copied slot");
+        check(equal(captured.kv[0],a.kv[0]) && captured.live.gdn==a.live.gdn && captured.live.ple==a.live.ple &&
+              captured.live.tails==a.live.tails && captured.live.dead==a.live.dead &&
+              captured.live.block_pos==a.live.block_pos,"live slot matches host reference");
+        // The batch keeps decoding in its original slot after publishing the prompt-only main state.
+        // Corrupt every byte that later windows may overwrite, including the whole physical last page.
+        other.fill(41);
+        check(conversation_slot_copy(ss,slot,g,ids,nullptr,err,SlotCopyPart::mutable_tail),"hold mutable main tail");
+        ConversationKv partial;
+        check(conversation_kv_save(partial,other.state,g,(int64_t)ids.size(),true,err) && !equal(partial,a.kv[0]),
+              "mutable update does not copy complete K/V pages");
+        main.fill_after(78,(int64_t)ids.size());
+        cuda_check(cudaMemset(ss.gdn_state,79,sizes.gdn));
+        cuda_check(cudaMemset(ss.ple_hist,80,sizes.ple));
+        cuda_check(cudaMemset(main.state.idx_dead,81,sizes.dead));
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_slot_copy(ss,slot,g,ids,nullptr,err,SlotCopyPart::immutable_prefix),
+              "resolve main state after slot appended");
+        SavedConversation restored_tail;
+        check(conversation_snapshot_save(restored_tail,view,slot,g,nullptr,err) &&
+              equal(restored_tail.kv[0],a.kv[0]) && restored_tail.live.gdn==a.live.gdn &&
+              restored_tail.live.ple==a.live.ple && restored_tail.live.tails==a.live.tails &&
+              restored_tail.live.dead==a.live.dead && restored_tail.live.block_pos==a.live.block_pos &&
+              restored_tail.checkpoints[0].used==17,"deferred SAVE preserves prompt bytes and checkpoint chain");
+        check(!conversation_slot_copy(ss,slot,g,checkpoints.front().ids,&checkpoints.front(),err,
+                  SlotCopyPart::immutable_prefix),"reject a checkpoint rewind as a deferred append");
+        check(conversation_slot_copy(slot,ss,g,ids,nullptr,err),"restore source fixture");
+        const auto& ck=checkpoints.front();
+        check(conversation_slot_copy(ss,slot,g,ck.ids,&ck,err),"rewind slot to shorter checkpoint");
+        std::vector<uint8_t> spare(sizes.dead);
+        cuda_check(cudaMemcpy(spare.data(),other.state.idx_pooled+(ck.ids.size()/4)*g.idx_key_dim,
+                              spare.size(),cudaMemcpyDeviceToHost));
+        check(spare==ck.dead && slot.ple_prev[0]==ck.ids[1] && slot.ple_prev[1]==ck.ids[2],
+              "rewound slot uses the checkpoint spare row and n-gram history");
+    }
     check(a.checkpoints[0].used == 17,"upstream checkpoint LRU stamp survives capture");
     fill(177);
     check(conversation_snapshot_save(b,view,ss,g,draft.state,err),"capture complete B");
@@ -272,8 +422,34 @@ void full_session(int fmt, int mode, int experts) {
 }
 
 int main() {
+    {
+        const std::vector<int32_t> prefix{4,5,6}, tail{7,8}, stale{7,9}, too_long(7,3);
+        const std::vector<int64_t> request{4,5,6,7,8}, other{3,5,6,7,8};
+        check(paired_slot_tail_matches(1,1,request,prefix,tail),"claim exact local receipt");
+        const std::vector<int32_t> measured{3,11,8,14,9,7}, unusual{3,8,11,14,9,7};
+        check(paired_slot_tail_windows(measured,11,4)==((1u<<1)|(1u<<4)) &&
+              paired_slot_tail_windows(unusual,11,4)==0 && paired_slot_tail_windows(tail,11,4)==(1u<<1),
+              "capture only actual scalar graph widths and reject an unplanned turn fence");
+        check(!paired_slot_tail_matches(0,1,request,prefix,tail) &&
+              !paired_slot_tail_matches(1,1,other,prefix,tail) &&
+              !paired_slot_tail_matches(1,1,request,prefix,stale) &&
+              !paired_slot_tail_matches(1,1,request,prefix,{}) &&
+              !paired_slot_tail_matches(1,1,request,prefix,too_long),"reject stale, wrong-slot and oversized tails");
+        DeferredSlotPrefix pending;
+        pending.publish(0,prefix);
+        check(!pending.resolve([](int,const auto&){return false;}) && pending.slot==0,
+              "failed materialization keeps its source");
+        pending.publish(1,tail);
+        check(pending.resolve([&](int s,const auto& ids){return s==1 && ids==tail;}) && pending.slot<0,
+              "superseded prefix resolves the latest owner");
+        pending.publish(0,prefix);
+        pending.discard();
+        check(pending.resolve([](int,const auto&){return false;}),"discarded or cancelled source is never read");
+    }
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
+    if (const char* lazy = std::getenv("STRATA_TEST_LAZY_HOST"); lazy && std::string(lazy) == "1")
+        lazy_snapshot_cases();
     for (int fmt : std::array<int,4>{kKvF16,kKvInt8,kKvQ4,3}) for (int mode : {0,1,2}) {
         if (fmt==3 && mode!=0) continue;
         Fixture f(fmt,mode);
@@ -296,7 +472,7 @@ int main() {
                 check(conversation_kv_bytes(f.state,f.g,bad,mode!=2)==0,"invalid extent cannot overflow byte estimate");
             }
         }
-        for (int64_t upto : {0,1,3,4,5,63,64,65,96}) {
+        for (int64_t upto : {0,1,3,4,5,15,16,17,63,64,65,96}) {
             const bool index=mode!=2;
             std::string err;
             f.fill(13);
@@ -335,7 +511,10 @@ int main() {
             if (mode==1) {
                 std::vector<int32_t> table((size_t)f.state.n_pages);
                 cuda_check(cudaMemcpy(table.data(),f.state.page_table,table.size()*4,cudaMemcpyDeviceToHost));
-                check(std::all_of(table.begin(),table.end(),[](int32_t x){return x==-1;}),"stale VRAM pages invalidated");
+                const bool prefix = qsa_kv_resident_prefix(f.state) && upto <= f.state.n_slots * a.page_size;
+                for (int64_t block = 0; block < f.state.n_pages; ++block)
+                    check(table[(size_t)block] == (prefix && block < f.state.n_slots ? block : -1),
+                          "restored stream map names only freshly restored pages");
             }
             if (mode==2 && upto>0) {
                 const auto s=qsa_real_shapes();

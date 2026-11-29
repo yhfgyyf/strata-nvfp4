@@ -31,6 +31,7 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
+#include "strata/core/lazy_host_kv.hpp"
 #include <cstdlib>
 #include <exception>
 #include <cuda_runtime.h>
@@ -664,8 +665,40 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
+bool qsa_kv_resident_prefix(const QsaState& st) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_KV_RESIDENT_PREFIX");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    const int format = qsa_kv_format(st);
+    return enabled && st.kv_mode == 1 &&
+           (format == strata::kernels::kKvInt8 || format == strata::kernels::kKvHybrid);
+}
 int64_t qsa_kv_resident_min() { return 20480; }
-uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes + LazyHostKv::total_pinned.load(); }
+bool qsa_host_ensure(const QsaState& st, int64_t cells, std::string& err) {
+    return !st.lazy_host || st.lazy_host->ensure(cells,err);
+}
+int64_t qsa_host_registration_cells(const QsaState& st) { return st.lazy_host ? LazyHostKv::band_cells : 0; }
+bool qsa_host_trim(const QsaState& st, int64_t cells, std::string& err, bool already_synchronized) {
+    if (!st.lazy_host || cells < 0) return true;
+    const int64_t last_live = std::max<int64_t>(0, cells - 1) / LazyHostKv::band_cells;
+    if ((st.lazy_host->covered() - 1) / LazyHostKv::band_cells <= last_live) return true;
+    // A replaced session can still have queued writes on another stream. Keep every registration until
+    // all accesses to that history have finished; the scheduler exclusively owns this state on reset.
+    if (!already_synchronized) {
+        const auto rc = cudaDeviceSynchronize();
+        if (rc != cudaSuccess) {
+            err = std::string("lazy host KV: waiting before trim: ") + cudaGetErrorString(rc);
+            return false;
+        }
+    }
+    if (!st.lazy_host->trim(cells)) {
+        err = "lazy host KV: driver could not release all discarded host registrations";
+        return false;
+    }
+    return true;
+}
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
@@ -688,6 +721,12 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope, int64_t ring_cells) {
+    // Standalone consumers such as the MTP drafter can launch append directly into their mirror.
+    return qsa_state_init(g, max_cells, base, st, share_rope, ring_cells, false);
+}
+
+uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                        const QsaState* share_rope, int64_t ring_cells, bool allow_lazy_host) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -798,7 +837,21 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_step[strata::kernels::kStepCount] = 0;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
-    if (p.mode != 0) {
+    st.lazy_host.reset();
+    static const bool lazy_requested=[] {
+        const char* v=std::getenv("STRATA_KV_LAZY_HOST");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    if (p.mode == 1 && (st.kv_int8 || st.kv_hybrid) && lazy_requested && allow_lazy_host) {
+        auto lazy=std::make_shared<LazyHostKv>();
+        std::string error;
+        const auto format = st.kv_hybrid ? strata::kernels::kKvHybrid : strata::kernels::kKvInt8;
+        if(!lazy->open(pages*s.page_size,s.n_head_kv,s.head_dim,st.host,error,format)) {
+            std::fprintf(stderr,"strata: %s\n",error.c_str());
+            return 0;
+        }
+        st.lazy_host=std::move(lazy);
+    } else if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
@@ -852,7 +905,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
         cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
     } else if (p.mode == 1) {
-        strata::kernels::kv_stream_reset(st.map, nullptr);
+        strata::kernels::kv_stream_reset(st.map, nullptr, qsa_kv_resident_prefix(st));
     } else {
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
@@ -861,6 +914,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+    std::string trim_error;
+    if (!qsa_host_trim(st,0,trim_error)) std::fprintf(stderr,"strata: %s\n",trim_error.c_str());
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
@@ -882,10 +937,8 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         cudaMemsetAsync(st.k_pool, 0, rows * s.head_dim * 2, cs);
         cudaMemsetAsync(st.v_pool, 0, rows * s.head_dim * 2, cs);
     }
-    // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
-    // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
-    // carries the unwritten cells past the end, which nothing reads.
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
+    // An empty sequence has no valid host rows to restore. Each causal row is written before its first read.
+    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream, qsa_kv_resident_prefix(st));
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
@@ -1023,7 +1076,12 @@ void stage_timing_report(int64_t n_layers) {
 // needs nothing from the layer it is called for beyond its index.
 static void dump_slot(float* dump, const ModelGeometry& g, int64_t layer, const float* src, uint64_t off,
                       uint64_t n, void* stream);
-bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,               const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,               std::string& err, float* dump) {    using namespace strata::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);    const int64_t n_kv = pos + 1;    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows. */    if ((int64_t) pos_base + pos >= st.max_cells || pos_base < 0) {        err = "qsa_layer: position " + std::to_string((long long) pos_base + pos) + " is outside the RoPE table (" + std::to_string((long long) st.max_cells) + " rows)";        return false;    }    const int64_t n_bid = n_kv / s.idx_block;    const int64_t width = qsa_selection_width(n_kv, s);    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
+bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,               const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,               std::string& err, float* dump) {
+    if (st.lazy_host && (pos<0 || pos>=st.max_cells || !qsa_host_ensure(st,pos+1,err))) {
+        if (err.empty()) err="lazy host KV: invalid token position";
+        return false;
+    }
+    using namespace strata::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);    const int64_t n_kv = pos + 1;    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows. */    if ((int64_t) pos_base + pos >= st.max_cells || pos_base < 0) {        err = "qsa_layer: position " + std::to_string((long long) pos_base + pos) + " is outside the RoPE table (" + std::to_string((long long) st.max_cells) + " rows)";        return false;    }    const int64_t n_bid = n_kv / s.idx_block;    const int64_t width = qsa_selection_width(n_kv, s);    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
 const auto normalize_rotate = [&](float* data, const WeightRef* norm, int rows, int cols) {
     try {
         if (native_qsa_enabled()) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, RMS_EPS, stream);

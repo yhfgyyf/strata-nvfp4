@@ -1,6 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "conversation_checked.hpp"
+#include "strata/core/lazy_host_kv.hpp"
 #include <cuda_runtime.h>
 
 #include <array>
@@ -94,9 +95,14 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
     }
     if (st.kv_mode == 1) {
         const auto& m = st.map;
-        if (m.n_blocks != st.n_pages || m.n_slots != st.n_slots || !m.page_table || !m.slot_block ||
+        if (m.n_blocks != st.n_pages || m.n_slots != st.n_slots || m.n_slots > m.n_blocks || !m.page_table || !m.slot_block ||
             !m.slot_stamp || !m.slot_ref || !m.ctl || !m.miss_block || !m.miss_slot) {
             error = "conversation snapshot: invalid streaming map";
+            return false;
+        }
+        if (qsa_kv_resident_prefix(st) && (m.page_table != st.page_table || !st.k_q || !st.k_scale ||
+            (st.kv_hybrid ? !st.v_q4 : !st.v_q || !st.v_scale))) {
+            error = "conversation snapshot: missing streamed resident K/V pools";
             return false;
         }
     }
@@ -116,6 +122,48 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     const cudaError_t e = cudaMemcpy(dst, src, n, cudaMemcpyDefault);
     if (e == cudaSuccess) return true;
     error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+    return false;
+}
+
+bool transfer_kv(void* dst, const void* src, size_t bytes, size_t part, size_t offset,
+                 const LazyHostKv* lazy, std::string& error) {
+    if (!lazy || part>=4) return transfer(dst,src,bytes,error);
+    for (size_t done=0;done<bytes;) {
+        const size_t n=std::min(bytes-done,lazy->transfer_limit((unsigned)part,offset+done));
+        if (!transfer((uint8_t*)dst+done,(const uint8_t*)src+done,n,error)) return false;
+        done+=n;
+    }
+    return true;
+}
+bool readable(const QsaState& st,int64_t cells,std::string& error) {
+    if (!st.lazy_host || cells<=st.lazy_host->covered()) return true;
+    error="conversation snapshot: source KV exceeds its registered extent";
+    return false;
+}
+
+bool restore_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    // Slots still contain the outgoing conversation. Warm a complete physical prefix, or let CLOCK refill
+    // long contexts from the restored authoritative copy. This also applies when swapping two live slots.
+    if (st.kv_mode == 1) {
+        auto shapes = strata::kernels::qsa_real_shapes();
+        shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
+        const bool prefix = qsa_kv_resident_prefix(st) &&
+                            strata::kernels::kv_prefix_fits(0, upto, st.n_slots * shapes.page_size);
+        if (prefix && upto > 0)
+            strata::kernels::kv_stage_from_host(qsa_attn_pools(st), st.host, qsa_kv_format(st),
+                                                (upto + shapes.page_size - 1) / shapes.page_size, shapes, nullptr, qsa_host_registration_cells(st));
+        strata::kernels::kv_stream_reset(st.map, nullptr, prefix);
+    }
+    if (st.kv_mode == 2 && upto > 0) {
+        auto shapes = strata::kernels::qsa_real_shapes();
+        shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
+        const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
+        strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
+                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
+    }
+    const auto status = cudaGetLastError();
+    if (status == cudaSuccess) return true;
+    error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
     return false;
 }
 } // namespace
@@ -148,7 +196,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                           int64_t unchanged_tokens, size_t* reused_bytes) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
-    if (!valid(st, l, upto, error)) return false;
+    if (!valid(st, l, upto, error) || !readable(st,l.cells,error)) return false;
     if (unchanged_tokens < 0 || unchanged_tokens > upto || unchanged_tokens > image.cells) {
         error = "conversation snapshot: invalid unchanged prefix";
         return false;
@@ -172,7 +220,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         dst[i]->resize(sizes[i]);
         if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                return transfer(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
+                return transfer_kv(p,src[i] ? static_cast<const uint8_t*>(src[i])+at : nullptr,n,i,at,st.lazy_host.get(),error);
             })) return false;
         if (reused_bytes) *reused_bytes += keep;
     }
@@ -202,27 +250,44 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
-    if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    if (!conversation_kv_validate(image, st, g, upto, index, error) ||
+        !qsa_host_ensure(st,image.cells,error) || !qsa_host_trim(st,image.cells,error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
+                return transfer_kv(static_cast<uint8_t*>(dst[i])+at,p,n,i,at,st.lazy_host.get(),error);
             })) return false;
-    // VRAM slots still contain the outgoing conversation. Resolve must refill
-    // them from the restored authoritative pools before any attention reads.
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
-    if (st.kv_mode == 2 && upto > 0) {
-        auto shapes = strata::kernels::qsa_real_shapes();
-        shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
-        const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
-        strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
-                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
+    return restore_residency(st, g, upto, error);
+}
+
+bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
+                          int64_t upto, bool index, std::string& error, SlotCopyPart part) {
+    Layout a{}, b{};
+    if (!layout(from, g, upto, index, a, error) || !valid(from, a, upto, error) ||
+        !layout(to, g, upto, index, b, error) || !valid(to, b, upto, error)) return false;
+    if (a.format != b.format) {
+        error = "slot copy: incompatible K/V formats";
+        return false;
     }
-    const auto status = cudaGetLastError();
-    if (status == cudaSuccess) return true;
-    error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
-    return false;
+    const auto src = pools(from), dst = pools(to);
+    if (!readable(from,a.cells,error) || !qsa_host_ensure(to,b.cells,error) || !qsa_host_trim(to,b.cells,error))
+        return false;
+    const std::array<size_t, 5> sizes = {a.data, a.value_data, a.scales, a.value_scales, a.pooled};
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (!sizes[i]) continue;
+        if (!src[i] || !dst[i]) { error = "slot copy: missing K/V payload"; return false; }
+        // New decode rows can overwrite the last partial K/V page and the indexer's spare row.
+        // Preserve both in full, including physical padding also exposed by disk snapshots.
+        const size_t immutable = i == 4 ? sizes[i] - sizes[i] / (size_t) a.pooled_rows :
+            sizes[i] / (size_t) a.cells * (size_t) (upto / a.page_size * a.page_size);
+        const size_t begin = part == SlotCopyPart::mutable_tail ? immutable : 0;
+        const size_t end = part == SlotCopyPart::immutable_prefix ? immutable : sizes[i];
+        if (end > begin && !transfer_kv(static_cast<uint8_t*>(dst[i]) + begin,
+                static_cast<const uint8_t*>(src[i]) + begin, end - begin, i, begin,
+                from.lazy_host ? from.lazy_host.get() : to.lazy_host.get(), error)) return false;
+    }
+    return part == SlotCopyPart::mutable_tail || restore_residency(to, g, upto, error);
 }
 
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
@@ -236,7 +301,7 @@ bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int6
 bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, std::string& error) {
     Layout l{};
-    if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error) || !readable(st,l.cells,error)) return false;
     SessionKvSource s;
     s.format = l.format; s.cells = l.cells; s.heads = g.n_head_kv; s.head_dim = g.head_dim;
     s.page_size = l.page_size; s.pooled_rows = l.pooled_rows; s.idx_dim = g.idx_key_dim;
@@ -244,9 +309,10 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     const auto src = pools(st);
     const auto sizes = s.sizes;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+    s.read = [src, sizes, why, lazy=st.lazy_host, cells=l.cells](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
-        return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
+        if(lazy && cells>lazy->covered()) { *why="snapshot source KV extent was released"; return false; }
+        return transfer_kv(dst,src[part] ? static_cast<const uint8_t*>(src[part])+offset : nullptr,n,part,offset,lazy.get(),*why);
     };
     s.error = [why] { return *why; };
     out = std::move(s);
@@ -255,13 +321,15 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
 
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
-    if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    if (!conversation_kv_validate(image, st, g, upto, index, error) || !readable(st,image.cells,error)) return false;
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
-    auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash) {
+    auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash,
+                       size_t array=4, size_t start=0) {
         for (size_t offset = 0; offset < bytes;) {
             const size_t n = std::min(buffer.size(), bytes - offset);
-            if (!transfer(buffer.data(), static_cast<const uint8_t*>(device) + offset, n, error)) return false;
+            if (!transfer_kv(buffer.data(),static_cast<const uint8_t*>(device)+offset,n,array,start+offset,
+                             st.lazy_host.get(),error)) return false;
             if (std::memcmp(buffer.data(), expected + offset, n) != 0) {
                 error = "conversation snapshot: restored K/V bytes differ";
                 return false;
@@ -275,9 +343,13 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     const auto authoritative = pools(st);
     for (size_t i = 0; i < saved.size(); ++i)
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
+                return compare(static_cast<const uint8_t*>(authoritative[i])+at,p,n,true,i,at);
             })) return false;
-    if (st.kv_mode == 2 && image.cells > 0) {
+    int32_t prefix = 0;
+    if (qsa_kv_resident_prefix(st) &&
+        !transfer(&prefix, st.map.ctl + strata::kernels::kKvIdentityPrefix, sizeof prefix, error)) return false;
+    if ((st.kv_mode == 2 || (prefix && strata::kernels::kv_prefix_fits(0, image.cells, st.n_slots * image.page_size)))
+        && image.cells > 0) {
         const auto resident = pools(st, true);
         const int64_t end = image.cells / image.page_size;
         const int64_t begin = std::max<int64_t>(0, end - st.n_slots);

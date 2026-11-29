@@ -5,6 +5,7 @@
 #include "strata/core/peer_experts.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/modelopt_experts.hpp"
 
 #include "strata/core/pinned.hpp"
 #include "strata/platform/memory.hpp"
@@ -458,6 +459,7 @@ bool file_tier_unbuffered(const std::vector<std::string>& paths, uint64_t arena_
 
 // ================================ THE FILE-BACKED SOURCE ================================
 
+FileExpertSource::FileExpertSource() = default;
 FileExpertSource::~FileExpertSource() { close(); }
 
 #if defined(__linux__)
@@ -559,7 +561,7 @@ FileExpertSource::IoCounters FileExpertSource::io_counters() const {
 void FileExpertSource::set_io_prefetch(bool on, int threads) {
     io_stop();
 #if defined(__linux__)
-    if (!on) return;
+    if (!on || modelopt_mode()) return; // raw tensors require the block permutation after reading
     if (base_ == nullptr || paths_.empty() || !direct_.empty()) return;   // unbuffered readers batch their own reads
     std::vector<int> fds;
     for (const std::string& path : paths_) {
@@ -797,15 +799,27 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
         }
     }
     const std::string path = pack_dir + "/experts.bin";
-    if (layout.native && !gguf_.empty() && !std::filesystem::exists(path)) {
-        // CS-T: no experts.bin - the model's GGUF shards, read in place
+    const std::string raw_index = pack_dir + "/modelopt_experts.idx";
+    const bool modelopt = std::filesystem::exists(raw_index);
+    if (modelopt && (!layout.native || std::filesystem::exists(path))) {
+        err = "FileExpertSource: ModelOpt metadata requires native_experts.txt and a directory without experts.bin";
+        return false;
+    }
+    if (modelopt || (layout.native && !gguf_.empty() && !std::filesystem::exists(path))) {
+        // The shards stay mapped. blob() assembles one expert in the standard temporary stage buffers.
         blobs_ = (int64_t) blob_count;
         n_layers_ = n_layers;
         n_expert_ = n_expert;
         layer_offsets_ = std::move(layer_offsets);
         layer_blob_bytes_ = std::move(layer_blob_bytes);
-        if (!open_gguf(err)) { close(); return false; }
-        record_inputs(path, gguf_, layout, true);
+        if (modelopt) {
+            if (!open_modelopt(raw_index, err)) { close(); return false; }
+        } else {
+            if (!open_gguf(err)) { close(); return false; }
+            record_inputs(path, gguf_, layout, true);
+        }
+        base_ = maps_.front().base;
+        for (uint64_t b : layer_blob_bytes_) stage_blob_ = std::max(stage_blob_, b);
         return true;
     }
 
@@ -935,6 +949,7 @@ void FileExpertSource::close() {
     complement_ready_ = false;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
+    modelopt_.reset();
     if (!maps_.empty()) {
         for (Map& m : maps_) {
 #if defined(_WIN32)
@@ -1016,6 +1031,76 @@ bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 // is three slices of three tensors, possibly in two shards (UD-Q4_K_XL's layer 11).  Nothing is read at open; a
 // blob is assembled when it is asked for (`blob`, into a small pool of buffers) or copied where it is needed
 // (`copy_blob`: the RAM copy, the prompt path's pinned stager buffers).
+bool FileExpertSource::map_shard(const std::string& path, std::string& err) {
+    Map m;
+#if defined(_WIN32)
+    const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::vector<wchar_t> wpath((size_t) (wide > 0 ? wide : 1));
+    if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wide);
+    HANDLE f = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    LARGE_INTEGER sz{};
+    if (f == INVALID_HANDLE_VALUE || !GetFileSizeEx(f, &sz)) {
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        err = "FileExpertSource: cannot open " + path;
+        return false;
+    }
+    HANDLE mh = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    void* view = mh != nullptr ? MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0) : nullptr;
+    if (view == nullptr) {
+        if (mh != nullptr) CloseHandle(mh);
+        CloseHandle(f);
+        err = "FileExpertSource: cannot map " + path;
+        return false;
+    }
+    m.file = f;
+    m.mapping = mh;
+    m.bytes = (uint64_t) sz.QuadPart;
+    m.base = (const uint8_t*) view;
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    struct stat st{};
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0) {
+        if (fd >= 0) ::close(fd);
+        err = "FileExpertSource: cannot open " + path;
+        return false;
+    }
+    void* view = mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (view == MAP_FAILED) { ::close(fd); err = "FileExpertSource: cannot map " + path; return false; }
+    m.fd = fd;
+    m.bytes = (uint64_t) st.st_size;
+    m.base = (const uint8_t*) view;
+#endif
+    maps_.push_back(m);
+    paths_.push_back(path);
+    return true;
+}
+
+bool FileExpertSource::open_modelopt(const std::string& index, std::string& err) {
+    const auto& layout = strata::kernels::cpu::expert_layout();
+    const auto& first = layout.fmt.front();
+    for (const auto& f : layout.fmt) {
+        if (f.gu_type != 40 || f.d_type != 40 || f.n_embd != first.n_embd || f.n_ff != first.n_ff) {
+            err = "FileExpertSource: expected uniform NVFP4 experts for " + index;
+            return false;
+        }
+    }
+    auto map = [this](const std::string& path, uint64_t& size, std::string& why) -> const uint8_t* {
+        if (!map_shard(path, why)) return nullptr;
+        size = maps_.back().bytes;
+        return maps_.back().base;
+    };
+    auto raw = std::make_unique<strata::modelopt::ExpertIndex>();
+    if (!raw->open(index, n_layers_, n_expert_, first.n_embd, first.n_ff, map, err)) return false;
+    modelopt_ = std::move(raw);
+    inputs_.emplace_back("ModelOpt expert index", index);
+    for (size_t i = 0; i < paths_.size(); ++i)
+        inputs_.emplace_back("ModelOpt expert shard " + std::to_string(i), paths_[i]);
+    std::fprintf(stderr, "FileExpertSource: reading %lld NVFP4 experts directly from %zu ModelOpt safetensors shards (%s)\n",
+                 (long long) blobs_, paths_.size(), index.c_str());
+    return true;
+}
+
 bool FileExpertSource::open_gguf(std::string& err) {
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!check_experts_gguf(gguf_, lay, err)) { err = "FileExpertSource: " + err; return false; }
@@ -1034,47 +1119,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
                                                                                             : gguf_;
             auto it = index.find(path);
             if (it == index.end()) {
-                Map m;
-#if defined(_WIN32)
-                const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-                std::vector<wchar_t> wpath((size_t) (wide > 0 ? wide : 1));
-                if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wide);
-                HANDLE f = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                       FILE_ATTRIBUTE_NORMAL, nullptr);
-                LARGE_INTEGER sz{};
-                if (f == INVALID_HANDLE_VALUE || !GetFileSizeEx(f, &sz)) {
-                    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-                    err = "FileExpertSource: cannot open " + path;
-                    return false;
-                }
-                HANDLE mh = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
-                void* view = mh != nullptr ? MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0) : nullptr;
-                if (view == nullptr) {
-                    if (mh != nullptr) CloseHandle(mh);
-                    CloseHandle(f);
-                    err = "FileExpertSource: cannot map " + path;
-                    return false;
-                }
-                m.file = f;
-                m.mapping = mh;
-                m.bytes = (uint64_t) sz.QuadPart;
-                m.base = (const uint8_t*) view;
-#else
-                const int fd = ::open(path.c_str(), O_RDONLY);
-                struct stat st{};
-                if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0) {
-                    if (fd >= 0) ::close(fd);
-                    err = "FileExpertSource: cannot open " + path;
-                    return false;
-                }
-                void* view = mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-                if (view == MAP_FAILED) { ::close(fd); err = "FileExpertSource: cannot map " + path; return false; }
-                m.fd = fd;
-                m.bytes = (uint64_t) st.st_size;
-                m.base = (const uint8_t*) view;
-#endif
-                maps_.push_back(m);
-                paths_.push_back(path);
+                if (!map_shard(path, err)) return false;
                 it = index.emplace(path, maps_.size() - 1).first;
             }
             const Map& m = maps_[it->second];
@@ -1088,14 +1133,28 @@ bool FileExpertSource::open_gguf(std::string& err) {
             role_bytes_[i] = per[r];
         }
     }
-    base_ = maps_.front().base;       // "opened"; mapped_blob answers nullptr in this mode
     warm_stamp_.reset(new std::atomic<uint32_t>[(size_t) (n_layers_ * n_expert_)]());
-    for (uint64_t b : layer_blob_bytes_) stage_blob_ = std::max(stage_blob_, b);
     return true;
+}
+
+bool FileExpertSource::copy_modelopt_reference(int64_t layer, int64_t expert, uint8_t* dst) const {
+    return modelopt_ && layer >= 0 && layer < n_layers_ && expert >= 0 && expert < n_expert_ &&
+           modelopt_->copy_reference(static_cast<size_t>(layer * n_expert_ + expert), dst);
+}
+
+bool FileExpertSource::within_resident_allocation(const uint8_t* ptr, uint64_t bytes) const {
+    const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
+    auto contains = [&](const void* block, uint64_t capacity) {
+        const uintptr_t start = reinterpret_cast<uintptr_t>(block);
+        return block && bytes && bytes <= capacity && address >= start && address - start <= capacity - bytes;
+    };
+    return contains(complement_host_, complement_bytes_) ||
+           contains(xstage_, static_cast<uint64_t>(xstage_cap_) * xstage_blob_);
 }
 
 bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const {
     if (dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    if (modelopt_) return modelopt_->copy((size_t) (layer * n_expert_ + expert), dst);
     if (!direct_.empty()) {   // #286: from the drive; a failed read falls back to the mapping below
         const Fill f{0, layer, expert, dst};
         if (read_direct(&f, 1)) return true;
@@ -1331,6 +1390,12 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
     for (int64_t i = 0; pairs != nullptr && i < n; ++i) {
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
+        if (modelopt_) {
+            modelopt_->advise((size_t) (l * n_expert_ + e), [](const uint8_t* p, size_t bytes) {
+                strata::platform::advise_willneed(p, bytes);
+            });
+            continue;
+        }
         if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
             if (const uint8_t* b = mapped_blob(l, e)) strata::platform::advise_willneed(b, layer_blob_bytes_[(size_t) l]);
             continue;
@@ -1381,7 +1446,7 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
             if (v != nullptr && std::atoi(v) == 0) return (Pvm) nullptr;
             return (Pvm) (void*) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory");
         }();
-        if (pvm != nullptr) {
+        if (pvm != nullptr && !role_ptr_.empty()) {
             std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
             ranges.reserve(todo.size() * 3);
             for (const Fill& f : todo)
@@ -1414,6 +1479,7 @@ uint64_t FileExpertSource::expert_bytes() const {
 }
 
 bool FileExpertSource::open_direct(std::string& why) {
+    if (modelopt_) { why += "; NVFP4 tensors are read through their safetensors mappings"; return false; }
 #if defined(_WIN32)
     for (const std::string& path : paths_) {
         const int wide = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
@@ -1947,7 +2013,7 @@ void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
 bool FileExpertSource::transient(int64_t layer, int64_t expert) const {
     // the io-prefetch staging of the experts.bin tier is the decode's: the prompt path keeps reading the mapping
     // (its own read-ahead hints), so this answers as it did without io prefetch
-    if ((role_ptr_.empty() && direct_.empty()) || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    if ((!modelopt_mode() && role_ptr_.empty() && direct_.empty()) || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (complement_ready_ && resident_blob(index) != nullptr)
         return false;
@@ -1977,7 +2043,7 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 }
 
 const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) const {
-    if (!role_ptr_.empty()) return nullptr;   // the GGUF in place: no contiguous blob in any file
+    if (modelopt_mode() || !role_ptr_.empty()) return nullptr;   // no contiguous runtime blob in these shards
     if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t i = (size_t) layer;
     if (i >= layer_offsets_.size() || i >= layer_blob_bytes_.size()) return nullptr;
@@ -2449,6 +2515,43 @@ bool FileExpertSource::pin_cache_complement(
     std::atomic<bool> failed{false};
     std::mutex fail_mu;
     const auto copy_t0 = std::chrono::steady_clock::now();
+    // The fully filled, synchronized GPU cache already owns the exact runtime
+    // bytes of the lend slots. Mirror those into RAM before the file workers:
+    // reading the three source projections a second time would compete for SATA.
+    std::vector<uint8_t> from_cache;
+    if (modelopt_ && keep_from < n_slots) {
+        from_cache.resize(offsets.size());
+        uint64_t mirrored = 0;
+        for (size_t i = 0; i < primary_gpu_pairs.size(); ++i) {
+            const int32_t slot = pair_slot[i];
+            if (slot < keep_from) continue;
+            const auto [layer, expert] = primary_gpu_pairs[i];
+            const size_t key = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+            const uint64_t off = offsets[key], n = layer_blob_bytes_[(size_t) layer];
+            if (off == kNoComplement) continue;
+            if (off > bytes || n > bytes - off || !cache.device_slot(slot)) {
+                err = "FileExpertSource: invalid resident GPU slot for a lent ModelOpt expert";
+                release();
+                return false;
+            }
+            const auto status = cudaMemcpy((uint8_t*) arena + off, cache.device_slot(slot), (size_t) n,
+                                           cudaMemcpyDeviceToHost);
+            if (status != cudaSuccess) {
+                err = std::string("FileExpertSource: cannot mirror a lent ModelOpt expert: ") + cudaGetErrorString(status);
+                (void) cudaGetLastError();
+                release();
+                return false;
+            }
+            from_cache[key] = 1;
+            mirrored += n;
+        }
+        copied.store(mirrored);
+        std::fprintf(stderr, "FileExpertSource: copied %.2f GiB of lent NVFP4 experts from the GPU cache to RAM\n",
+                     (double) mirrored / 1073741824.0);
+    }
+    auto needs_file = [&](size_t key) {
+        return offsets[key] != kNoComplement && (from_cache.empty() || !from_cache[key]);
+    };
     std::string fail_msg;
     auto fail = [&](const std::string& m) {
         std::lock_guard<std::mutex> lock(fail_mu);
@@ -2473,14 +2576,14 @@ bool FileExpertSource::pin_cache_complement(
             if (direct_.empty()) {   // mapped reads: ask for the layer's blobs before copying them
                 std::vector<std::pair<int32_t, int32_t>> ahead;
                 for (int64_t expert = 0; expert < n_expert_; ++expert)
-                    if (offsets[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != kNoComplement)
+                    if (needs_file((size_t) layer * (size_t) n_expert_ + (size_t) expert))
                         ahead.emplace_back((int32_t) layer, (int32_t) expert);
                 (void) advise_pairs(ahead.data(), (int64_t) ahead.size());
             }
             for (int64_t expert = 0; expert < n_expert_; ++expert) {
                 const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+                if (!needs_file(index)) continue;
                 const uint64_t offset = offsets[index];
-                if (offset == kNoComplement) continue;
                 if (offset > bytes || blob_bytes > bytes - offset) {
                     fail("FileExpertSource: invalid blob bounds while building the cache complement");
                     return;
@@ -2505,7 +2608,7 @@ bool FileExpertSource::pin_cache_complement(
                 return;
             }
 #if !defined(_WIN32)
-            if (role_ptr_.empty()) {   // experts.bin; the GGUF in place leaves its pages to the OS
+            if (maps_.empty()) {   // experts.bin; the shards in place leave their pages to the OS
             const uint64_t layer_offset = layer_offsets_[(size_t) layer];
             const uint64_t layer_bytes = blob_bytes * (uint64_t) n_expert_;
             const uint64_t layer_end = layer_offset + layer_bytes;
@@ -2795,7 +2898,7 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         }
         if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (result != nullptr) ++reads_;
+    if (result != nullptr) reads_.fetch_add(1, std::memory_order_relaxed);
     return result;
 }
 
@@ -3017,7 +3120,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
-    if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
+    if (d.plan != nullptr && !d.plan->device_resident && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
@@ -3242,7 +3345,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const auto c1 = std::chrono::steady_clock::now();
     if (any_cpu) {
         // #578 --remote-expert-opt: a token whose experts all run on a GPU (CUDA0 or a helper) needs no CPU activation
-        const bool ep = d.remote_count > 0 && d.remote[0]->optimized_decode();
+        static const bool compact = [] { const char* v = std::getenv("STRATA_COMPACT_HANDOFF"); return v && v[0] == '1'; }();
+        const bool ep = compact || (d.remote_count > 0 && d.remote[0]->optimized_decode());
         for (int64_t t = 0; t < n_tok; ++t) {
             if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations

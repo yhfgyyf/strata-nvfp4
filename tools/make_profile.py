@@ -21,10 +21,16 @@ held, on the IQ3_S 4-way rig).
     python tools/make_profile.py [TRACE ...] [--base data/expert-profile.bin | --no-base] [--reorder] [--out PATH]
                                  [--n-expert 256]      (a pruned model: GSQ-RCO Coder keeps 256 of 512)
 
+For a paired wave experiment, use the actual full/retained slot counts from the loan ledger.
+The top full-cache set stays the same. The destination must be a new file.
+
+    python tools/make_profile.py --base SOURCE --cache-slots N --wave-depth D [--under-loan-slots K] --out NEW
+
 A routing trace comes from a one-shot engine run with `--dump-routing FILE` (a prompt typical of your use; the
 routed experts of every layer and position are written).  Point the model config's `--expert-profile` at the result.
 """
 import argparse
+import hashlib
 import struct
 from collections import defaultdict
 from pathlib import Path
@@ -70,6 +76,38 @@ def write_profile(path, ranked, n_expert=N_EXPERT):
             f.write(struct.pack("<%di" % n_expert, *table[layer]))
 
 
+def reorder_wave_profile(blob, slots, depth, kept=None):
+    """Reorder only the first `slots` entries of a STRP v1 file and its inverse slot table."""
+    if len(blob) < 24:
+        raise ValueError("truncated profile header")
+    magic, ver, nl, ne, want, n = struct.unpack_from("<4s5I", blob)
+    if magic != MAGIC or ver != VERSION or not (0 < nl <= 65535 and 0 < ne <= 65535 and n <= want and n <= nl * ne):
+        raise ValueError("invalid STRP v1 geometry or entry count")
+    if not 0 < slots <= n or not 0 < depth < nl or (kept is not None and not 0 <= kept <= slots):
+        raise ValueError("cache slots, wave depth or under-loan slot count outside the source profile")
+    table = 24 + n * 4
+    if len(blob) not in (table, table + nl * ne * 4):
+        raise ValueError("incorrect profile length")
+    pairs = list(struct.iter_unpack("<HH", blob[24:table]))
+    if len(set(pairs)) != n or any(l >= nl or e >= ne for l, e in pairs):
+        raise ValueError("duplicate or invalid (layer, expert) in the source ranking")
+    with_table = len(blob) > table
+    if with_table:
+        inverse = {(l * ne + e): i for i, (l, e) in enumerate(pairs)}
+        if any(v != inverse.get(i, -1) for i, (v,) in enumerate(struct.iter_unpack("<i", blob[table:]))):
+            raise ValueError("source ranking and inverse slot table disagree")
+    # Keep the same decode resident set. Within it, retain more duplicated early-layer
+    # weights in the low physical slots that survive a prefill loan.
+    prefix = sorted(pairs[:slots], key=lambda p: p[0] >= depth)
+    result = bytearray(blob)
+    for i, (l, e) in enumerate(prefix):
+        struct.pack_into("<HH", result, 24 + i * 4, l, e)
+        if with_table:
+            struct.pack_into("<i", result, table + (l * ne + e) * 4, i)
+    saved = None if kept is None else sum(l < depth for l, _ in prefix[:kept]) - sum(l < depth for l, _ in pairs[:kept])
+    return bytes(result), saved
+
+
 def rank_profile(base_pairs, trace_freq, n_expert=N_EXPERT, no_base=False, reorder=False):
     """The ranked (layer, expert) list and the counts it was built from (`base`, `trace`, `fill`).
 
@@ -105,10 +143,29 @@ def main():
     ap.add_argument("--reorder", action="store_true",
                     help="rank the traces' pairs before the base's (the base, then the fill, follow); needed with a "
                          "base that already ranks every pair, where --base alone cannot change the order")
-    ap.add_argument("--out", default=str(ROOT / "data" / "expert-profile.bin"))
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--wave-depth", type=int, help="move layers below this index first inside an existing cache set")
+    ap.add_argument("--cache-slots", type=int, help="full cache slots from the engine loan ledger, required with --wave-depth")
+    ap.add_argument("--under-loan-slots", type=int, help="report the additional early experts retained at this slot count")
     ap.add_argument("--n-expert", type=int, default=N_EXPERT, help="experts per layer (default 512)")
     a = ap.parse_args()
 
+    if any(v is not None for v in (a.wave_depth, a.cache_slots, a.under_loan_slots)):
+        if a.traces or a.no_base or a.reorder or a.wave_depth is None or a.cache_slots is None or a.out is None:
+            ap.error("wave reordering requires --wave-depth, --cache-slots and a new --out file with one base profile")
+        try:
+            source = Path(a.base).read_bytes()
+            result, spared = reorder_wave_profile(source, a.cache_slots, a.wave_depth, a.under_loan_slots)
+            with a.out.open("xb") as dest:
+                dest.write(result)
+        except (ValueError, OSError) as exc:
+            ap.error(str(exc))
+        print(f"{a.out}  sha256={hashlib.sha256(result).hexdigest()}  source_sha256={hashlib.sha256(source).hexdigest()}")
+        if spared is not None:
+            print(f"early-layer experts retained additionally under the loan: {spared}")
+        return
+    if a.out is None:
+        a.out = ROOT / "data" / "expert-profile.bin"
     ne = a.n_expert
     freq = defaultdict(int)
     for t in a.traces:

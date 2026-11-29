@@ -24,6 +24,8 @@ public:
     /// The same with caller-owned device buffers (the prompt path borrowing expert-cache slots).
     bool init_external(void* stream, uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes,
                        std::string& err);
+    /// Retain the current borrowed workspace when changing the handle's compute stream at a quiescent boundary.
+    bool set_stream_with_workspace(void* stream, std::string& err);
 
     /// Y[T, N] (fp32, row stride ldy) = X[T, K] (bf16, row-major) . W[N, K]^T (bf16, row-major).  `beta` = 1 adds.
     /// Below sm_80 (no BF16 tensor cores): Volta converts both to FP16 and runs the FP16 tensor-core GEMM (Turing with
@@ -42,6 +44,8 @@ public:
 
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
     /// X's padded row stride, taken only by STRATA_PF_PAD's path (0 = K).
+    /// STRATA_PREFILL_Q8_FP8=1 uses scaled E4M3 inputs and FP32 output for the large Qwen Q8_0 GDN/QSA projections
+    /// on SM89. It reuses the dequantization scratch and requires contiguous input, beta = 0 and T >= 512.
     /// On an MMQ build a beta = 0 product whose type is covered, whose K is a multiple of 256 values and whose matrix fits
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: STRATA_DENSE_MMQ=1).
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
@@ -65,6 +69,8 @@ private:
     uint16_t* scratch_ = nullptr;
     int64_t scratch_elems_ = 0;
     void* workspace_ = nullptr;
+    size_t workspace_bytes_ = 0;
+    void* fp8_lt_ = nullptr;
     bool external_ = false;
     void* hipblaslt_state_ = nullptr;
     bool f16_io_ = false;

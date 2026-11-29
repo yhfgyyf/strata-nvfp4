@@ -9,6 +9,7 @@
 // then times both over a prompt chunk (the old one in batches of 32, as prefill.cpp calls it).
 // HIP builds (S6): the same checks for the RDNA4 matrix-core kernel (STRATA_HIP_WMMA), skipped (77) off gfx12.
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
+// SM89 INT8 v3 bitwise comparison and alternating operator timing: --i8v3-banks [context] [queries] [reps].
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -40,7 +41,135 @@ template <typename T> T* up(const std::vector<T>& h) {
 float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
 
-int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0
+#ifdef STRATA_QSA_I8V3_PROBE
+// Only the operator fixture instantiates two-part arithmetic. The production binary accepts the two exact arms.
+int resident_probe(int mode, int64_t ctx, int64_t nq, int reps, const k::QsaShapes& s, int64_t cap,
+                   const std::vector<float>& q, const std::vector<int8_t>& kq, const std::vector<int8_t>& vq,
+                   const std::vector<uint16_t>& ks, const std::vector<uint16_t>& vs, const std::vector<int32_t>& table,
+                   const std::vector<int32_t>& ids, const std::vector<int32_t>& steps, const k::QsaAttnPools& pl,
+                   const float* d_q, const int32_t* d_ids, const int32_t* d_steps) {
+    const int64_t heads = s.n_head, kvheads = s.n_head_kv, hd = s.head_dim, page = s.page_size;
+    const bool identity = mode != 2;
+    const char* layout = identity ? "identity" : "shuffled";
+    std::vector<int64_t> samples{0, 1, 2, 3, 4, 5, 6, 7, nq / 2, nq - 1};
+    samples.erase(std::remove_if(samples.begin(), samples.end(), [&](auto i) { return i >= nq; }), samples.end());
+    std::sort(samples.begin(), samples.end());
+    samples.erase(std::unique(samples.begin(), samples.end()), samples.end());
+    std::vector<double> refs(samples.size() * heads * hd);
+    for (size_t si = 0; si < samples.size(); ++si) {
+        const int64_t qi = samples[si], width = steps[qi * k::kStepCount + k::kStepWidth];
+        for (int64_t h = 0; h < heads && width; ++h) {
+            std::vector<int64_t> rows(width);
+            std::vector<double> weights(width);
+            const float* query = q.data() + (qi * heads + h) * hd;
+            for (int c = 0; c < width; ++c) {
+                const int cell = ids[qi * cap + c];
+                if (cell < 0 || cell >= steps[qi * k::kStepCount + k::kStepNKv]) {
+                    std::fprintf(stderr, "invalid oracle cell\n");
+                    return 1;
+                }
+                rows[c] = (table[cell / page] * kvheads + h / (heads / kvheads)) * page + cell % page;
+                double dot = 0;
+                for (int d0 = 0; d0 < hd; d0 += 64) {
+                    const double sc = h2f(ks[rows[c] * (hd / 64) + d0 / 64]);
+                    for (int d = d0; d < d0 + 64; ++d) dot += query[d] * (kq[rows[c] * hd + d] * sc);
+                }
+                weights[c] = dot / std::sqrt((double) hd);
+            }
+            const double maximum = *std::max_element(weights.begin(), weights.end());
+            double l = 0;
+            for (double& w : weights) { w = std::exp(w - maximum); l += w; }
+            double* ref = refs.data() + (si * heads + h) * hd;
+            for (int c = 0; c < width; ++c) for (int d0 = 0; d0 < hd; d0 += 64) {
+                const double a = weights[c] / l * h2f(vs[rows[c] * (hd / 64) + d0 / 64]);
+                for (int d = d0; d < d0 + 64; ++d) ref[d] += vq[rows[c] * hd + d] * a;
+            }
+        }
+    }
+    float* out = nullptr;
+    ck(cudaMalloc(&out, q.size() * sizeof(float)), "resident probe output");
+    std::vector<float> golden(q.size()), value(q.size());
+    cudaEvent_t begin, end;
+    ck(cudaEventCreate(&begin), "timer");
+    ck(cudaEventCreate(&end), "timer");
+    k::qsa_prompt_attn_set_i8v3_banks(1);
+    k::qsa_prompt_attn_set_imma(1);
+    auto launch = [&](int arm) {
+        k::qsa_prompt_attn_set_i8v3_identity(arm);
+        if (!k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, out, nq, nullptr, identity ? ctx : 0)) {
+            std::fprintf(stderr, "resident dispatch refused pools\n");
+            std::exit(2);
+        }
+        const int took = k::qsa_prompt_attn_probe_last();
+        if (took != (identity ? arm : 0)) {
+            std::fprintf(stderr, "wrong resident dispatch: requested %d, observed %d\n", arm, took);
+            std::exit(2);
+        }
+    };
+    const std::vector<int> arms = mode == 4 ? std::vector<int>{0, 17} : mode == 3 ? std::vector<int>{0, 16} : mode == 2 ?
+                                  std::vector<int>{0, 3, 4, 16} : std::vector<int>{0, 3, 4};
+    bool ok = true;
+    for (int arm : arms) {
+        ck(cudaMemset(out, 0xff, q.size() * sizeof(float)), "poison resident output");
+        launch(arm);
+        auto& data = arm ? value : golden;
+        ck(cudaMemcpy(data.data(), out, q.size() * sizeof(float), cudaMemcpyDeviceToHost), "resident output");
+        const bool approximate = identity && (arm == 16 || arm == 17);
+        size_t bit_diff = 0, nonfinite = 0, outside = 0, ref_outside = 0;
+        double max_delta = 0, max_ref = 0, sumsq = 0;
+        for (size_t i = 0; i < data.size(); ++i) {
+            const double delta = std::fabs((double) data[i] - golden[i]);
+            max_delta = std::max(max_delta, delta);
+            sumsq += delta * delta;
+            bit_diff += std::memcmp(&data[i], &golden[i], sizeof(float)) != 0;
+            nonfinite += !std::isfinite(data[i]) || !std::isfinite(golden[i]);
+            outside += delta > 2e-4 * (1 + std::fabs((double) golden[i]));
+        }
+        for (size_t si = 0; si < samples.size(); ++si) for (int h = 0; h < heads; ++h) for (int d = 0; d < hd; ++d) {
+            const double ref = refs[(si * heads + h) * hd + d];
+            const double err = std::fabs(data[(samples[si] * heads + h) * hd + d] - ref);
+            max_ref = std::max(max_ref, err);
+            ref_outside += err > (approximate ? 2e-4 : 2e-5) * (1 + std::fabs(ref));
+        }
+        int regs = 0, shared = 0, active = 0, reserved = 0;
+        ck(static_cast<cudaError_t>(k::qsa_prompt_attn_probe_resources(identity ? arm : 0, &regs, &shared, &active, &reserved)),
+           "resident footprint");
+        std::printf("I8V3_RESIDENT layout=%s ctx=%lld queries=%lld cap=%lld requested=%d actual=%d regs=%d "
+                    "shared=%d reserved=%d active=%d floats=%zu bitdiff=%zu nonfinite=%zu out_of_tol=%zu "
+                    "maxdelta=%.9g rms=%.9g refcoords=%zu refmax=%.9g ref_out_of_tol=%zu\n", layout,
+                    (long long) ctx, (long long) nq, (long long) cap, arm, identity ? arm : 0, regs, shared, reserved, active,
+                    data.size(), bit_diff, nonfinite, outside, max_delta, std::sqrt(sumsq / data.size()), refs.size(), max_ref,
+                    ref_outside);
+        ok = ok && nonfinite == 0 && ref_outside == 0 && (approximate ? outside == 0 : bit_diff == 0);
+    }
+    if (ok && identity) {
+        std::vector<std::vector<float>> timings(arms.size());
+        for (int round = 0; round < 4; ++round) for (size_t k = 0; k < arms.size(); ++k) {
+            const size_t a = (k + round) % arms.size();
+            const int arm = arms[a];
+            ck(cudaEventRecord(begin), "time start");
+            for (int n = 0; n < reps; ++n) launch(arm);
+            ck(cudaEventRecord(end), "time end");
+            ck(cudaEventSynchronize(end), "time sync");
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms, begin, end), "time elapsed");
+            timings[a].push_back(ms / reps);
+            std::printf("RESIDENT_TIME round=%d arm=%d ms=%.6f\n", round, arm, ms / reps);
+        }
+        for (size_t a = 0; a < arms.size(); ++a) {
+            auto& v = timings[a];
+            std::sort(v.begin(), v.end());
+            std::printf("RESIDENT_MEDIAN arm=%d min=%.6f median=%.6f max=%.6f\n", arms[a], v[0], (v[1] + v[2]) * 0.5, v[3]);
+        }
+    }
+    ck(cudaEventDestroy(begin), "timer");
+    ck(cudaEventDestroy(end), "timer");
+    ck(cudaFree(out), "free output");
+    return ok ? 0 : 1;
+}
+#endif
+
+int run(int fmt, int64_t ctx, int64_t nq, int reps, bool compare_banks = false, int resident_mode = 0) {   // fmt 1 int8, 0 fp16, 2 q4_0
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     if (fmt == 2) {   // mode 4 (Q4_0 KV) runs on sm_80 and newer only: below that the dispatcher keeps the old kernel
         int dev = 0, major = 0;
@@ -91,7 +220,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     }
     std::vector<int32_t> table(pages);
     for (int64_t i = 0; i < pages; ++i) table[i] = (int32_t) i;
-    std::shuffle(table.begin(), table.end(), rng);
+    if (resident_mode == 0 || resident_mode == 2) {
+        std::shuffle(table.begin(), table.end(), rng);
+        if (resident_mode == 2 && pages > 1 && std::is_sorted(table.begin(), table.end())) std::swap(table[0],table[1]);
+    }
     // queries at positions ctx - nq .. ctx - 1
     const int64_t cap = k::qsa_selection_width(ctx, s);
     std::vector<int32_t> ids((size_t) (nq * cap), 0), steps((size_t) (nq * k::kStepCount), 0);
@@ -102,6 +234,9 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         const int64_t pos = ctx - nq + i, nkv = pos + 1;
         const int64_t w = k::qsa_selection_width(nkv, s);
         int32_t* sel = ids.data() + i * cap;
+        steps[i * k::kStepCount + k::kStepPos] = (int32_t)pos;
+        steps[i * k::kStepCount + k::kStepNKv] = (int32_t)nkv;
+        steps[i * k::kStepCount + k::kStepNBid] = (int32_t)(nkv / PS);
         steps[i * k::kStepCount + k::kStepWidth] = (int32_t) w;
         if (w == nkv) {
             for (int64_t c = 0; c < w; ++c) sel[c] = (int32_t) c;
@@ -181,6 +316,25 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                         su * grp / sw, 100.0 * su / sw, grp);
         }
     }
+    // Small fixtures exercise empty, sub-tile, tile and tile-plus-one masks, uniform softmax and
+    // sharp tied maxima. Long fixtures retain the serving geometry and ordinarily distributed operands.
+    if (resident_mode && ctx <= 2111 && !std::getenv("QA_DUMP")) {
+        const int widths[] = {0,1,2,31,32,33};
+        for (int i=0; i<6 && i<nq; ++i) {
+            const int n=std::min<int>(widths[i],steps[i*k::kStepCount+k::kStepNKv]);
+            steps[i*k::kStepCount+k::kStepWidth]=n;
+            for (int c=0;c<n;++c) ids[i*cap+c]=c;
+        }
+        if (nq>2 && ctx>1) for (int h=0;h<NKV;++h) {
+            const int64_t row=(table[0]*NKV+h)*PS;
+            std::copy_n(kq.data()+row*HD, HD, kq.data()+(row+1)*HD);
+            std::copy_n(ks.data()+row*(HD/64), HD/64, ks.data()+(row+1)*(HD/64));
+            for(int g=0;g<NH/NKV;++g) for(int d=0;d<HD;++d)
+                q[(2*NH+h*(NH/NKV)+g)*HD+d]=32.0f*kq[row*HD+d]*h2f(ks[row*(HD/64)+d/64]);
+        }
+        if (nq>3) std::fill(q.begin()+3*NH*HD,q.begin()+4*NH*HD,0.f);
+        if (nq>4) for (int d=0;d<NH*HD;++d) q[4*NH*HD+d]*=16.f;
+    }
     k::QsaAttnPools pl;
     if (fmt == 2) { pl.k_q4 = up(k4); pl.v_q4 = up(v4); }
     else if (fmt == 1) { pl.k_q = up(kq); pl.v_q = up(vq); pl.k_scale = up(ks); pl.v_scale = up(vs); }
@@ -199,6 +353,14 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     const int32_t* d_ids = up(ids);
     const int32_t* d_steps = up(steps);
     const float* d_q = up(q);
+#ifdef STRATA_QSA_I8V3_PROBE
+    if (resident_mode) {
+        const int result=resident_probe(resident_mode,ctx,nq,reps,s,cap,q,kq,vq,ks,vs,table,ids,steps,pl,d_q,d_ids,d_steps);
+        cudaFree((void*)pl.k_q);cudaFree((void*)pl.v_q);cudaFree((void*)pl.k_scale);cudaFree((void*)pl.v_scale);
+        cudaFree((void*)pl.page_table);cudaFree((void*)d_q);cudaFree((void*)d_ids);cudaFree((void*)d_steps);
+        return result;
+    }
+#endif
     float *d_old = nullptr, *d_new = nullptr, *scratch = nullptr;
     const int64_t batch = 32;
     ck(cudaMalloc(&d_old, nq * NH * HD * 4), "malloc");
@@ -227,6 +389,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     };
     old_run();
     new_run();
+    if (compare_banks) k::qsa_prompt_attn_set_i8v3_banks(0);
     if (fmt == 1) imma_run();
     ck(cudaDeviceSynchronize(), "run");
     std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size()), im(fmt == 1 ? o.size() : 0);
@@ -320,6 +483,43 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                     "v2 %.3f -> IMMA %.3f ms per chunk (%.2fx)\n", ok_im ? "PASS" : "FAIL", (long long) ctx, (long long) nq,
                     err_im, err_new, err_old, d_iv, d_iv / scale, ms_v2 / reps, ms_im / reps, ms_v2 / ms_im);
     }
+    if (compare_banks) {
+        k::qsa_prompt_attn_set_i8v3_banks(1);
+        ck(cudaMemset(d_im, 0xff, im.size() * sizeof(float)), "poison candidate output");
+        imma_run();
+        std::vector<float> output(im.size());
+        ck(cudaMemcpy(output.data(), d_im, im.size() * sizeof(float), cudaMemcpyDeviceToHost), "bank output");
+        size_t different = 0, nonfinite = 0;
+        for (size_t i = 0; i < im.size(); ++i) {
+            different += std::memcmp(&output[i], &im[i], sizeof(float)) != 0;
+            nonfinite += !std::isfinite(im[i]) || !std::isfinite(output[i]);
+        }
+        std::vector<float> samples[2];
+        for (int round = 0; round < 6; ++round) for (int order = 0; order < 2; ++order) {
+            const int arm = (round + order) % 2;
+            k::qsa_prompt_attn_set_i8v3_banks(arm);
+            ck(cudaEventRecord(e0), "bank timer start");
+            for (int r = 0; r < reps; ++r) imma_run();
+            ck(cudaEventRecord(e1), "bank timer stop");
+            ck(cudaEventSynchronize(e1), "bank timer sync");
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms, e0, e1), "bank elapsed");
+            samples[arm].push_back(ms / reps);
+            std::printf("I8V3_BANKS_SAMPLE round=%d arm=%d ms=%.6f\n", round, arm, ms / reps);
+        }
+        float medians[2];
+        for (int arm = 0; arm < 2; ++arm) {
+            std::sort(samples[arm].begin(), samples[arm].end());
+            medians[arm] = (samples[arm][2] + samples[arm][3]) / 2;
+        }
+        std::printf("I8V3_BANKS ctx=%lld queries=%lld cap=%lld outputs=%zu different=%zu nonfinite=%zu "
+                    "original_ms=%.6f banks_ms=%.6f speedup=%.4f\n", (long long)ctx, (long long)nq,
+                    (long long)cap, im.size(), different, nonfinite, medians[0], medians[1], medians[0]/medians[1]);
+        ok_im = ok_im && different == 0 && nonfinite == 0;
+        k::qsa_prompt_attn_set_i8v3_banks(-1);
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
     k::qsa_prompt_attn_set_imma(-1);
     cudaFree(d_im);
     const bool ok1 = err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale) && ok_im;
@@ -338,6 +538,37 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef STRATA_QSA_I8V3_PROBE
+    if (argc == 6 && !std::strcmp(argv[1], "--i8v3-banks") &&
+        (!std::strcmp(argv[2], "identity") || !std::strcmp(argv[2], "identity16") ||
+         !std::strcmp(argv[2], "identity-p16") || !std::strcmp(argv[2], "shuffled"))) {
+        const int64_t ctx=std::atoll(argv[3]),nq=std::atoll(argv[4]);const int reps=std::atoi(argv[5]);
+        if(ctx<1 || ctx>262144 || nq<1 || nq>ctx || reps<1) return 2;
+        int dev,major,minor;ck(cudaGetDevice(&dev),"device");ck(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev),"major");
+        ck(cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev),"minor");
+        if(major!=8 || minor!=9) return 77;
+        const int mode = !std::strcmp(argv[2], "identity-p16") ? 4 : !std::strcmp(argv[2], "identity16") ? 3 :
+                         argv[2][0] == 'i' ? 1 : 2;
+        return run(1,ctx,nq,reps,false,mode);
+    }
+#endif
+    if (argc > 1 && std::strcmp(argv[1], "--i8v3-banks") == 0) {
+        const int64_t ctx = argc > 2 ? std::atoll(argv[2]) : 32768;
+        const int64_t nq = argc > 3 ? std::atoll(argv[3]) : 2048;
+        const int reps = argc > 4 ? std::atoi(argv[4]) : 3;
+        if (ctx < 1 || ctx > 262144 || nq < 1 || nq > ctx || reps < 1 || argc > 5) return 2;
+        int dev = 0, major = 0, minor = 0;
+        ck(cudaGetDevice(&dev), "device");
+        ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "major");
+        ck(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev), "minor");
+        std::printf("I8V3_BANKS device=%d sm=%d%d\n", dev, major, minor);
+        if (major != 8 || minor != 9) return 77;
+        if (std::getenv("STRATA_QSA_WARP") || std::getenv("STRATA_PROMPT_ATTN_V1") || std::getenv("STRATA_EMULATE_CC")) {
+            std::fprintf(stderr, "run the SM89 comparison with native v3 dispatch\n");
+            return 2;
+        }
+        return run(1, ctx, nq, reps, true);
+    }
 #if defined(__HIP_PLATFORM_AMD__)
     // S6: on AMD the kernel under test is the RDNA4 matrix-core one (opt-in in the engine); other cards skip
     {

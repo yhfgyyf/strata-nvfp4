@@ -25,6 +25,14 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& state
                               int64_t upto, bool include_index, std::string& error);
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                              int64_t upto, bool include_index, std::string& error);
+// After mutable_tail, the destination may only be used after immutable_prefix has completed from
+// the same, append-only source. It can instead be discarded by a full restore or a fresh prompt.
+enum class SlotCopyPart { full, mutable_tail, immutable_prefix };
+// Copies the same prefix and restores the destination's streaming/ring residency directly from
+// another live state. Both states belong to the current device and must be quiescent.
+bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
+                          int64_t upto, bool include_index, std::string& error,
+                          SlotCopyPart part = SlotCopyPart::full);
 // Diagnostic read-back after a synchronized restore. Uses 64 KiB of stack
 // workspace, compares authoritative bytes and resident draft-ring pages, and
 // fingerprints the authoritative payload only. Never changes model state.
@@ -60,6 +68,11 @@ bool conversation_checkpoint_save(ConversationCheckpoint& checkpoint, const Sess
                                   const ModelGeometry& g, std::string& error);
 bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, SessionState& session,
                                      const ModelGeometry& g, std::string& error);
+// Copy the live prefix into another slot on this GPU. For a rewind, use the checkpoint's
+// recurrent and indexer state alongside the original slot's immutable K/V prefix.
+bool conversation_slot_copy(const SessionState& from, SessionState& to, const ModelGeometry& g,
+                            const std::vector<int32_t>& ids, const ConversationCheckpoint* at,
+                            std::string& error, SlotCopyPart part = SlotCopyPart::full);
 
 struct ConversationView {
     const std::vector<int32_t>& ids;

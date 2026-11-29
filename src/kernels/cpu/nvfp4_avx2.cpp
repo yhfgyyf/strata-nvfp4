@@ -19,6 +19,11 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(__x86_64__) && !defined(_MSC_VER) && __has_include(<avxvnniintrin.h>) && __has_include(<cpuid.h>)
+#include <cpuid.h>
+#define STRATA_CPU_VEX_VNNI 1
+#endif
+
 namespace strata::kernels::cpu {
 namespace {
 
@@ -40,6 +45,19 @@ const int prefetch_ahead = [] {
     const char* v = std::getenv("STRATA_NVFP4_PREFETCH");
     return v ? std::atoi(v) : 2048;
 }();
+
+bool use_avx_vnni() {
+#if defined(STRATA_CPU_VEX_VNNI)
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_NVFP4_AVX_VNNI");
+        unsigned a, b, c, d;
+        return v && std::strcmp(v, "1") == 0 && __get_cpuid_count(7, 1, &a, &b, &c, &d) && (a & (1u << 4));
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 
@@ -77,10 +95,23 @@ struct Acts {   // per token and block, the two Q8_0 blocks' scales; built once 
     }
 };
 
-template <int NT>
+template <bool Vnni>
+inline __m256i dot4(__m256i mag, __m256i signed_act) {
+#if defined(STRATA_CPU_VEX_VNNI)
+    if constexpr (Vnni) {
+        // The largest E2M1 magnitude is 12, so the two-byte sums in the AVX2 path never saturate.
+        // Keep the translation unit callable on plain AVX2 CPUs. CPUID dispatch is outside the row loop.
+        __m256i sum = _mm256_setzero_si256();
+        __asm__("%{vex%} vpdpbusd {%2, %1, %0|%0, %1, %2}" : "+x"(sum) : "x"(mag), "x"(signed_act));
+        return sum;
+    }
+#endif
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(mag, signed_act), _mm256_set1_epi16(1));
+}
+
+template <int NT, bool Vnni>
 inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
     const __m128i kv = _mm_loadu_si128((const __m128i*) kvalues_fp4);
-    const __m256i ones = _mm256_set1_epi16(1);
     __m256 acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
     const block_nvfp4* x = (const block_nvfp4*) row;
@@ -96,8 +127,8 @@ inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
             const block_q8_0* yb = a.y[t] + 2 * ib;
             const __m256i q01 = _mm256_loadu_si256((const __m256i*) yb[0].qs);
             const __m256i q23 = _mm256_loadu_si256((const __m256i*) yb[1].qs);
-            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a01, _mm256_sign_epi8(q01, v01)), ones);
-            const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a23, _mm256_sign_epi8(q23, v23)), ones);
+            const __m256i p1 = dot4<Vnni>(a01, _mm256_sign_epi8(q01, v01));
+            const __m256i p2 = dot4<Vnni>(a23, _mm256_sign_epi8(q23, v23));
             const float* dy = a.dy + (size_t) t * 2 * a.nb + 2 * ib;
             const __m256 s01 = _mm256_mul_ps(u01, _mm256_broadcast_ss(dy));
             const __m256 s23 = _mm256_mul_ps(u23, _mm256_broadcast_ss(dy + 1));
@@ -108,13 +139,13 @@ inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
     for (int t = 0; t < NT; ++t) res[t] = hsum8(acc[t]);
 }
 
-template <int NT>
+template <int NT, bool Vnni>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, float* const* ff, int r0, int r1,
              float sg, float su) {
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot<NT>(blob + (size_t) r * gu_row, a, g);
-        row_dot<NT>(blob + up_off + (size_t) r * gu_row, a, u);
+        row_dot<NT, Vnni>(blob + (size_t) r * gu_row, a, g);
+        row_dot<NT, Vnni>(blob + up_off + (size_t) r * gu_row, a, u);
         for (int t = 0; t < NT; ++t) {   // native_gu_rows' ggml path, operation for operation
             const float gs = g[t] * sg, us = u[t] * su;
             ff[t][r] = (gs / (1.f + std::exp(-gs))) * us;
@@ -122,13 +153,32 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, f
     }
 }
 
-template <int NT>
+template <int NT, bool Vnni>
 void dot_rows(const uint8_t* w, size_t row_bytes, const Acts& a, float* const* out, int r0, int r1, float scale) {
     float res[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot<NT>(w + (size_t) r * row_bytes, a, res);
+        row_dot<NT, Vnni>(w + (size_t) r * row_bytes, a, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t] * scale;
     }
+}
+
+// Select once per expert chunk. Both paths use the same scale multiplies, FMA sequence and horizontal sum.
+template <typename F>
+void dispatch(int width, F run) {
+    auto select_width = [&]<bool Vnni>() {
+        switch (width) {
+            case 1: run.template operator()<1, false>(); break;
+            case 2: run.template operator()<2, Vnni>(); break;
+            case 3: run.template operator()<3, Vnni>(); break;
+            case 4: run.template operator()<4, Vnni>(); break;
+            case 5: run.template operator()<5, Vnni>(); break;
+            case 6: run.template operator()<6, Vnni>(); break;
+            case 7: run.template operator()<7, Vnni>(); break;
+            default: run.template operator()<8, Vnni>(); break;
+        }
+    };
+    if (width > 1 && use_avx_vnni()) select_width.template operator()<true>();
+    else select_width.template operator()<false>();
 }
 
 // windows wider than kMaxW (not from the pool) run in balanced slices of at most kMaxW
@@ -151,16 +201,9 @@ void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
     slices(nt, [&](int t0, int w) {
         const Acts a(act + t0, w, n / QK_NVFP4);
         float* const* f = ff + t0;
-        switch (w) {
-            case 1: gu_rows<1>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 2: gu_rows<2>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 3: gu_rows<3>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 4: gu_rows<4>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 5: gu_rows<5>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 6: gu_rows<6>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            case 7: gu_rows<7>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-            default: gu_rows<8>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
-        }
+        dispatch(w, [&]<int Nt, bool Vnni>() {
+            gu_rows<Nt, Vnni>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up);
+        });
     });
 }
 
@@ -169,16 +212,9 @@ void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const
     slices(nt, [&](int t0, int k) {
         const Acts a(act + t0, k, n / QK_NVFP4);
         float* const* o = out + t0;
-        switch (k) {
-            case 1: dot_rows<1>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 2: dot_rows<2>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 3: dot_rows<3>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 4: dot_rows<4>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 5: dot_rows<5>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 6: dot_rows<6>(w, row_bytes, a, o, r0, r1, scale); break;
-            case 7: dot_rows<7>(w, row_bytes, a, o, r0, r1, scale); break;
-            default: dot_rows<8>(w, row_bytes, a, o, r0, r1, scale); break;
-        }
+        dispatch(k, [&]<int Nt, bool Vnni>() {
+            dot_rows<Nt, Vnni>(w, row_bytes, a, o, r0, r1, scale);
+        });
     });
 }
 

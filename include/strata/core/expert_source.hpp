@@ -41,6 +41,8 @@
 #include <string>
 #include <vector>
 
+namespace strata::modelopt { class ExpertIndex; }
+
 namespace strata::kernels::cpu {
 struct ExpertLayout;
 }
@@ -275,6 +277,7 @@ struct GpuPlanSink {
     /// holds the arena's device alias.
     int pcie_mode = 0;
     int32_t cpu_jobs = 0;   ///< host only: the distinct experts the pool computes for the layer just published
+    bool device_resident = false;      ///< this window builds the resident-only plan on the GPU
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
@@ -285,6 +288,7 @@ struct GpuPlanSink {
 /// ggml-cpu's dot is not (d ~ 0: most move). Until both fits have data, and while `on` is off, pcie_num's share.
 struct PcieModel {
     bool on = false;
+    int max_per_layer = 0;  ///< positive: cap the learned share and its exploration probes
     double a = 0, c = 0, d = 0, p0 = 0, g0 = 0, g = 0;   ///< the fits (read by `pick`)
     int np0 = 0;
     double A[3][3] = {}, B[3] = {};   ///< the CPU fit's normal equations, [1, n_c, n_p]
@@ -353,16 +357,17 @@ struct PcieModel {
     /// The PCIe count for a layer of `nmiss` misses (`fixed`: pcie_num's).  Every 64th layer with a miss that would
     /// keep them all on one side moves one to the other, so both fits keep seeing both.
     int pick(int nmiss, int fixed) {
-        int m = fixed;
+        const int limit = on && max_per_layer > 0 ? std::min(nmiss, max_per_layer) : nmiss;
+        int m = std::min(fixed, limit);
         if (ready()) {
             double best = 1e300;
-            for (int k = 0; k <= nmiss; ++k) {
+            for (int k = 0; k <= limit; ++k) {
                 const double cpu = nmiss - k > 0 ? a + c * (nmiss - k) + d * k : p0;
                 const double t = std::max(g0 + g * k, cpu);
                 if (t < best - 1e-6) { best = t; m = k; }
             }
         }
-        if (on && nmiss >= 1 && (++explore & 63u) == 0) m = m == 0 ? 1 : m == nmiss ? nmiss - 1 : m;
+        if (on && limit >= 1 && (++explore & 63u) == 0) m = m == 0 ? 1 : m == limit ? limit - 1 : m;
         return m;
     }
 };
@@ -587,7 +592,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
 /// token - which is the only way they get debugged before speed matters.
 class FileExpertSource : public ExpertSource {
 public:
-    FileExpertSource() = default;
+    FileExpertSource();
     ~FileExpertSource() override;
     FileExpertSource(const FileExpertSource&) = delete;
     FileExpertSource& operator=(const FileExpertSource&) = delete;
@@ -601,12 +606,16 @@ public:
     /// CS-T: a native pack WITHOUT experts.bin, after `set_gguf`, maps the model's GGUF shards instead (every file
     /// native_experts.txt names, after `check_experts_gguf`), and assembles a blob from its three role slices when
     /// it is asked for: the SSD tier, read in place through the OS file cache, with no 30-77 GB experts.bin copy.
-    /// With experts.bin present nothing changes.
+    /// A modelopt_experts.idx reads the original NVFP4 shard tensors and assembles their lossless runtime layout.
     bool open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
     /// CS-T: the --native shard (native_experts.txt names the other files beside it); see `open`.
     void set_gguf(const std::string& native) { gguf_ = native; }
     /// Whether the experts are read from the GGUF shards in place (no experts.bin).
     bool gguf_mode() const { return !role_ptr_.empty(); }
+    bool modelopt_mode() const { return modelopt_ != nullptr; }
+    /// Scalar assembly from the original immutable raw tensor spans, bypassing every runtime cache and exchange.
+    bool copy_modelopt_reference(int64_t layer, int64_t expert, uint8_t* dst) const;
+    bool within_resident_allocation(const uint8_t* ptr, uint64_t bytes) const;
     /// Pin a compact host mirror of experts absent from a fully filled static GPU cache. The mmap remains open
     /// as a fallback for later cache reloads. This is opt-in because the complement may still be a large allocation.
     ///
@@ -740,7 +749,7 @@ public:
 
     /// Blobs touched, for the driver to report.  With `h = 0` this is `48 * k` per token and the number is only
     /// interesting once Phase 3 makes it not so.
-    int64_t reads() const override { return reads_; }
+    int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
 
     // ---- the Linux I/O path of the mapped file tier (STRATA_IO_PREFETCH=1, opt in; no effect on Windows)
     //
@@ -775,6 +784,9 @@ private:
     /// The blob's bytes from the mapped file(s) - experts.bin, or the three GGUF role slices - into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
     bool open_gguf(std::string& err);
+    bool map_shard(const std::string& path, std::string& err);
+    bool open_modelopt(const std::string& index, std::string& err);
+    std::unique_ptr<strata::modelopt::ExpertIndex> modelopt_;
     const uint8_t* staged_blob(int64_t layer, int64_t expert);
     bool claim_stage(int64_t key, size_t& v, bool& fill, bool ahead = false);
     bool fill_stage(size_t v, int64_t layer, int64_t expert, uint8_t* dst);
@@ -790,7 +802,7 @@ private:
     std::vector<void*> direct_;               ///< #286: per file, an unbuffered handle (Windows) or O_DIRECT fd (Linux)
     std::vector<int> role_file_;              ///< 3 x n_layers: index into maps_ / direct_
     /// blobs assembled in the stage buffers (`blob` hands those out): the GGUF in place, or any unbuffered source
-    bool staged() const { return !role_ptr_.empty() || !direct_.empty() || io_pf_; }
+    bool staged() const { return modelopt_mode() || !role_ptr_.empty() || !direct_.empty() || io_pf_; }
     static constexpr uint64_t kNoComplement = detail::kNoCacheComplement;
     // ---- CS-T: the GGUF shards in place
     std::string gguf_;
@@ -885,7 +897,7 @@ private:
     uint64_t xstage_blob_ = 0;
     int64_t exchanges_ = 0;
     std::atomic<int64_t> file_reads_{0};
-    int64_t reads_ = 0;
+    std::atomic<int64_t> reads_{0};
 #if defined(_WIN32)
     void* file_ = nullptr;
     void* mapping_ = nullptr;

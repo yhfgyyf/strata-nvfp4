@@ -29,7 +29,20 @@ namespace strata::kernels {
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 
+/// The caller guarantees all selected cells are in [0, identity_cells), whose logical and physical pages
+/// are identical for this launch. Zero preserves arbitrary paging and needs no host or device scan.
+bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream, int64_t identity_cells);
+
+/// Tests: override the identity-page candidate (0 baseline, 3 or 4 CTA launch bound, -1 process setting).
+void qsa_prompt_attn_set_i8v3_identity(int arm);
+#ifdef STRATA_QSA_I8V3_PROBE
+int qsa_prompt_attn_probe_last();
+int qsa_prompt_attn_probe_resources(int arm, int* regs, int* bytes, int* blocks, int* reserved);
+#endif
 /// Tests: the int8-KV kernel on INT8 tensor cores (1), v2 (0), or as STRATA_PROMPT_ATTN_IMMA says (-1).
 void qsa_prompt_attn_set_imma(int on);
+/// Tests: force the SM89 INT8 v3 shared layout (1), the original (0), or the process setting (-1).
+void qsa_prompt_attn_set_i8v3_banks(int on);
 
 }  // namespace strata::kernels

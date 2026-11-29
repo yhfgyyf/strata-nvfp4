@@ -21,6 +21,29 @@
 
 namespace strata::kernels {
 namespace {
+struct SmallStateCopies { SmallStateCopy copies[kSmallStateCopies]; };
+__global__ void copy_small_states_kernel(SmallStateCopies batch) {
+    const SmallStateCopy c = batch.copies[blockIdx.x];
+    auto* dst = reinterpret_cast<uint32_t*>(c.dst);
+    const auto* src = reinterpret_cast<const uint32_t*>(c.src);
+    for (int64_t i = threadIdx.x; i < c.count; i += blockDim.x) dst[i] = src[i];
+}
+}
+void copy_small_states(const SmallStateCopy* copies, int count, void* stream) {
+    if (count == 0) return;
+    if (!copies || count < 0 || count > kSmallStateCopies) {
+        std::fprintf(stderr, "copy_small_states: invalid descriptors\n"); std::exit(1);
+    }
+    SmallStateCopies batch{};
+    for (int i = 0; i < count; ++i) {
+        if (copies[i].count < 0 || (copies[i].count && (!copies[i].src || !copies[i].dst))) {
+            std::fprintf(stderr, "copy_small_states: invalid span\n"); std::exit(1);
+        }
+        batch.copies[i] = copies[i];
+    }
+    copy_small_states_kernel<<<count, 128, 0, (cudaStream_t) stream>>>(batch);
+}
+namespace {
 
 constexpr int S = 128;          // GDN state size
 constexpr int RG = 4;
@@ -1035,6 +1058,7 @@ static_assert(kVerifyMaxT * 10 <= kResidentPlanMax, "resident_plan: one thread p
 // the parallel scan keeps one partial sum per warp in s_wsum[4] and packs (entries << 16 | groups) in an int
 static_assert(kResidentPlanMax <= 128 && kResidentPlanMax % 32 == 0, "resident_plan: at most 4 warps");
 static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count must stay below 2^15");
+template<bool Mixed = false>
 __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
@@ -1053,7 +1077,7 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
         eid = ids[tid];
         s_ids[tid] = eid;
         slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        if (slot < 0) atomicOr(&s_bad, 1);
+        if (!Mixed && slot < 0) atomicOr(&s_bad, 1);
     }
     __syncthreads();
     if (s_bad) {
@@ -1113,7 +1137,7 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
         ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         start[grp_idx] = ent_start;
     }
-    if (tid < n) {
+    if (tid < n && (!Mixed || slot >= 0)) {
         const int fj_warp = first_j >> 5;
         int fj_tot = s_excl[first_j];
 #pragma unroll
@@ -1125,11 +1149,12 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
         tok[out_idx] = tid / k;
     }
     if (tid == 0) {
-        const int groups = (s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3]) & 0xffff;
-        start[groups] = n;
-        start2[0] = n;
+        const int total = s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3];
+        const int groups = total & 0xffff, entries = Mixed ? total >> 16 : n;
+        start[groups] = entries;
+        start2[0] = entries;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = entries;
         counts[2] = 0;
         if (skip != nullptr) {
             __threadfence();
@@ -1223,9 +1248,16 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err) {
-    resident_plan_kernel<<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
+    resident_plan_kernel<false><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
                                                               blob, plan, capx, skip, ring, plan_err);
     check("resident_plan");
+}
+void mixed_resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                         int32_t* plan, long long capx, void* stream) {
+    resident_plan_kernel<true><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer,
+        n_expert, cache_base, slot_off, blob, plan, capx, nullptr, 0, nullptr);
+    check("mixed_resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
     wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);

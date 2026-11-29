@@ -16,9 +16,13 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qsa_select.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -156,6 +160,115 @@ void ple(cudaStream_t s) {
     }
 }
 
+// Replay the slot verifier's grouped score, selection and attention calls at different positions.
+// Each slot has its own index, K/V and page permutation. The first plan exercises the full eight-row
+// window; the uneven one moves the second slot's starting offset and leaves four rows untouched.
+void slot_qsa(cudaStream_t stream) {
+    const auto s = k::qsa_real_shapes();
+    constexpr int rows = 8;
+    constexpr int cells = 42048;
+    const int pages = cells / s.page_size;
+    const int blocks = 262144 / s.idx_block + 2;  // capacity of the production score array
+    const int pooled_rows = cells / s.idx_block + 1;
+    const int qwidth = s.n_head * s.head_dim;
+    const int iwidth = s.idx_n_head * s.idx_dim;
+    const int cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const size_t stride = k::qsa_decode_attn_scratch_floats(cap, s);
+    std::mt19937 rng(451);
+    auto floats = [&](size_t count) {
+        std::vector<float> host(count);
+        std::uniform_real_distribution<float> real(-1.f, 1.f);
+        for (float& v : host) v = real(rng);
+        return upload(host);
+    };
+    const size_t kv_bytes = (size_t)cells * s.n_head_kv * s.head_dim;
+    std::vector<int8_t> codes(4 * kv_bytes);
+    for (auto& c : codes) c = (int8_t) ((int)(rng() % 255) - 127);
+    int8_t* kv = upload(codes);
+    std::vector<uint16_t> scales(4 * kv_bytes / 64);
+    for (auto& sc : scales) sc = k::f16_from_f32((1.f + (rng() % 8)) / 128.f);
+    uint16_t* scale = upload(scales);
+    std::vector<int32_t> page_ids(2 * pages);
+    for (int b = 0; b < 2; ++b) {
+        auto begin = page_ids.begin() + b * pages;
+        for (int i = 0; i < pages; ++i) begin[i] = i;
+        std::shuffle(begin, begin + pages, rng);
+    }
+    int32_t* table = upload(page_ids);
+    float* pooled = floats(2ull * pooled_rows * s.idx_dim);
+    float* dead = floats(2 * s.idx_dim);
+    float* q = floats(rows * qwidth);
+    float* qi = floats(rows * iwidth);
+    float* scratch = dalloc<float>(rows * stride);
+    int32_t* step = dalloc<int32_t>(rows * k::kStepCount);
+    const size_t nscores = (size_t)rows * blocks, nids = (size_t)rows * cap, nout = rows * qwidth;
+    float* scores = dalloc<float>(2 * nscores);
+    int32_t* ids = dalloc<int32_t>(2 * nids);
+    float* out = dalloc<float>(2 * nout);
+    for (const auto width : {std::array<int, 2>{4,4}, std::array<int, 2>{1,3}}) {
+        cudaGraphExec_t exe[2]{};
+        for (int grouped = 0; grouped < 2; ++grouped) {
+            ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "QSA capture");
+            int offset = 0;
+            for (int b = 0; b < 2; ++b) {
+                k::QsaAttnPools p;
+                p.k_q = kv + 2*b*kv_bytes; p.v_q = p.k_q + kv_bytes;
+                p.k_scale = scale + 2*b*(kv_bytes/64); p.v_scale = p.k_scale + kv_bytes/64;
+                p.page_table = table + b*pages;
+                const int n = grouped ? width[b] : 1;
+                for (int end = offset + width[b]; offset < end; offset += n) {
+                    const auto* st = step + offset * k::kStepCount;
+                    float* sc = scores + grouped*nscores + (size_t)offset*blocks;
+                    int32_t* ix = ids + grouped*nids + (size_t)offset*cap;
+                    k::qsa_block_scores(pooled + (size_t)b*pooled_rows*s.idx_dim, dead + b*s.idx_dim,
+                                        qi + offset*iwidth, st, n, blocks, s, sc, stream);
+                    k::qsa_block_topk(sc, st, n, blocks, cap, s, ix, stream);
+                    k::qsa_decode_attn_batch(q + offset*qwidth, p, ix, st, cap, s, scratch + offset*stride,
+                                             out + grouped*nout + offset*qwidth, n, stream);
+                }
+            }
+            cudaGraph_t graph = nullptr;
+            ck(cudaStreamEndCapture(stream, &graph), "QSA end capture");
+            ck(cudaGraphInstantiate(&exe[grouped], graph, 0), "QSA instantiate");
+            ck(cudaGraphDestroy(graph), "QSA destroy graph");
+        }
+        for (const auto pos : {std::array<int, 2>{1,2050}, std::array<int, 2>{16878,28541},
+                               std::array<int, 2>{41838,129}}) {
+            std::vector<int32_t> hstep(rows * k::kStepCount);
+            int offset = 0;
+            for (int b = 0; b < 2; ++b)
+                for (int j = 0; j < width[b]; ++j, ++offset)
+                    k::qsa_step_fill(hstep.data() + offset*k::kStepCount, pos[b] + j, s);
+            ck(cudaMemcpyAsync(step, hstep.data(), hstep.size()*4, cudaMemcpyHostToDevice, stream), "QSA steps");
+            ck(cudaMemsetAsync(scores, 0x5a, 2*nscores*4, stream), "QSA scores fill");
+            ck(cudaMemsetAsync(ids, 0x5a, 2*nids*4, stream), "QSA ids fill");
+            ck(cudaMemsetAsync(out, 0x5a, 2*nout*4, stream), "QSA output fill");
+            for (auto graph : exe) ck(cudaGraphLaunch(graph, stream), "QSA replay");
+            ck(cudaStreamSynchronize(stream), "QSA replay sync");
+            const auto selections = read(ids, 2*nids);
+            bool causal = true;
+            for (int t = 0; t < offset; ++t) {
+                const int* st = hstep.data() + t*k::kStepCount;
+                for (int i = 0; i < st[k::kStepWidth]; ++i) {
+                    const int id = selections[nids + (size_t)t*cap + i];
+                    if (id < 0 || id >= st[k::kStepNKv]) causal = false;
+                }
+            }
+            const auto sc = read(scores, 2*nscores);
+            const auto attn = read(out, 2*nout);
+            char label[100];
+            std::snprintf(label, sizeof(label), "slot QSA widths %d+%d, positions %d/%d (scores, ids, attention)",
+                          width[0], width[1], pos[0], pos[1]);
+            report(label, causal && !std::memcmp(sc.data(), sc.data()+nscores, nscores*4) &&
+                          !std::memcmp(selections.data(), selections.data()+nids, nids*4) &&
+                          !std::memcmp(attn.data(), attn.data()+nout, nout*4));
+        }
+        for (auto graph : exe) ck(cudaGraphExecDestroy(graph), "QSA destroy executable");
+    }
+    cudaFree(kv); cudaFree(scale); cudaFree(table); cudaFree(pooled); cudaFree(dead);
+    cudaFree(q); cudaFree(qi); cudaFree(scratch); cudaFree(step); cudaFree(scores); cudaFree(ids); cudaFree(out);
+}
+
 }  // namespace
 
 int main() {
@@ -168,6 +281,7 @@ int main() {
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     gr_post(s);
     ple(s);
+    slot_qsa(s);
     std::printf("verify_batch_parity: %s\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;
 }

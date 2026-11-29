@@ -35,6 +35,8 @@ public:
     void close();
     bool is_open() const;
     uint64_t size() const;
+    /// Compare the two open file objects (including hard-linked paths).
+    bool same_file(const DirectFile& other) const;
     static constexpr uint32_t alignment() { return 4096; }
 
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request

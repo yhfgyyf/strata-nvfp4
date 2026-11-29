@@ -35,6 +35,7 @@ struct SessionState {
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
+    std::shared_ptr<QsaState[]> owned_qsa_states;
     void* qsa_state_arena = nullptr;
     QsaBuffers qsa_bufs;                 ///< scratch, shared across the 12 (they never run concurrently)
     void* qsa_buf_arena = nullptr;
@@ -103,6 +104,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
+/// Registers all lazy INT8 host mirrors for an imminent prefill or CUDA graph replay.
+bool session_ensure_host_kv(const SessionState& s, int64_t pos, int64_t count, std::string& err);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);

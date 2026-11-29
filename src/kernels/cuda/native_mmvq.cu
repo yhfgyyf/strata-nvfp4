@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -1151,6 +1152,25 @@ struct SmallTraits<IQ4NLBlock, 4> {
 // llama.cpp's generic multi-column table (ncols 2-4: 4 warps; 5-8: 2 warps; always 2 rows per block): faster,
 // equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
 bool g_multi_exact = true;   // until the upstream layout is timed on an idle GPU (plan rule: default only what is measured)
+int g_qwen_rows = -1;
+int qwen_rows() {
+    static const int value = [] { const char* v = std::getenv("STRATA_QWEN_Q8_ROWS"); return v ? std::atoi(v) : 0; }();
+    return g_qwen_rows >= 0 ? g_qwen_rows : value;
+}
+bool qwen_rows_sm89() {
+    static thread_local int cached_device = -1;
+    static thread_local bool supported = false;
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) return false;
+    if (device != cached_device) {
+        int major = 0, minor = 0;
+        supported = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+                    major == 8 && minor == 9;
+        cached_device = device;
+    }
+    return supported;
+}
 
 // S26 STRATA_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same
 static bool s26_tsum_on() {
@@ -1271,6 +1291,19 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     // the PAIR arguments, unused here (launch_pdl passes every parameter)
     const typename F::Block* const no_w2 = nullptr;
     float* const no_y2 = nullptr;
+    if constexpr (std::is_same_v<typename F::Block, Q80Block>) {
+        const bool measured = (n_in == 6144 && n_out == 2560 && (NCOLS == 2 || NCOLS == 3 || NCOLS == 4 || NCOLS == 6 || NCOLS == 7)) ||
+                              (n_in == 2560 && ((n_out == 6144 && (NCOLS == 6 || NCOLS == 7)) ||
+                               (n_out == 10240 && (NCOLS == 6 || NCOLS == 7 || NCOLS == 8)) ||
+                               (n_out == 12288 && (NCOLS == 3 || NCOLS == 4 || NCOLS == 6 || NCOLS == 7 || NCOLS == 8))));
+        const int mode = qwen_rows();
+        if ((n_in == 2560 || n_in == 6144) && (mode == 4 || (mode == 1 && measured && qwen_rows_sm89()))) {
+            const unsigned blocks = unsigned((std::size_t(n_out) + 3) / 4);
+            launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 4, true, false>, dim3(blocks), threads, 0, s,
+                       w, x, y, n_in, n_out, no_w2, no_y2);
+            return;
+        }
+    }
     // #783 PR-h (stuchapin909): two rows per block for every K, not only small K - each row keeps its own partial sums and
     // reduction, so a row's result does not depend on its neighbour; STRATA_NO_MMVQ_ROWS2=1 keeps one row for large K
     static const bool rows1 = [] {
@@ -1909,9 +1942,9 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 // (0.42-0.94x the old loop, which reaches ~1.5 TB/s on the 10240-row qkv).
 bool g_mmvq_v2 = [] { const char* v = std::getenv("STRATA_MMVQ_V2"); return v != nullptr && v[0] == '1'; }();
 constexpr int V2_ROWS = 2, V2_MAX_MATS = 3;
-struct Q8Group { const Q80Block* w[V2_MAX_MATS]; float* y[V2_MAX_MATS]; int n_out[V2_MAX_MATS]; int blk0[V2_MAX_MATS + 1]; int n; };
+struct Q8Group { const Q80Block* w[V2_MAX_MATS]; float* y[V2_MAX_MATS]; int n_out[V2_MAX_MATS]; int blk0[V2_MAX_MATS + 1]; int n; const int32_t* row_ids = nullptr; };
 
-template<int NCOLS>
+template<int NCOLS, bool INDEXED = false>
 __launch_bounds__(WARPS * WARP, 4)
 __global__ void native_q8_0_group_kernel(const Q8Group g, const Q81Block* __restrict__ x, int n_in) {
     using F = SmallTraits<Q80Block, 8>;
@@ -1932,7 +1965,8 @@ __global__ void native_q8_0_group_kernel(const Q8Group g, const Q81Block* __rest
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
-                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                const int row = INDEXED ? g.row_ids[row0 + i] : row0 + i;
+                const std::size_t block = std::size_t(row) * blocks_per_row + kbx;
                 const typename F::W wv = F::load(w + block, kqs);
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
@@ -2504,6 +2538,32 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
+
+// The draft vocabulary keeps its original row order without a second head copy.
+void native_q8_0_mmvq_indexed(const void* weights, const int32_t* row_ids,
+                              const void* x_q8_1, float* y, int n_in, int n_out,
+                              int ncols, void* stream) {
+    validate_shape(n_in, ncols, 32);
+    validate_pointer(weights); validate_pointer(row_ids);
+    validate_pointer(x_q8_1); validate_pointer(y); validate_stream(stream);
+    if (n_out <= 0) throw std::invalid_argument("indexed Q8 head needs output rows");
+    Q8Group g{};
+    g.w[0] = static_cast<const Q80Block*>(weights); g.y[0] = y;
+    g.n_out[0] = n_out; g.blk0[1] = (n_out + V2_ROWS - 1) / V2_ROWS;
+    g.n = 1; g.row_ids = row_ids;
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+#define INDEXED_CASE(T) case T: native_q8_0_group_kernel<T, true><<<unsigned(g.blk0[1]), dim3(WARP, WARPS), 0, s>>>(g, x, n_in); break
+    switch (ncols) {
+        INDEXED_CASE(1); INDEXED_CASE(2); INDEXED_CASE(3); INDEXED_CASE(4);
+        INDEXED_CASE(5); INDEXED_CASE(6); INDEXED_CASE(7); INDEXED_CASE(8);
+        default: throw std::invalid_argument("indexed Q8 head needs 1..8 input rows");
+    }
+#undef INDEXED_CASE
+    launch_check();
+}
+
+void native_mmvq_set_qwen_rows(int rows) { g_qwen_rows = rows; }
 
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {

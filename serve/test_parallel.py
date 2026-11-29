@@ -4,6 +4,7 @@ A fake engine (a Python script speaking the engine's GEN / BGEN / BT / BDONE / B
 real StrataEngine and Service, so the server's side is tested without a GPU: requests up to N run at once, more
 wait for a slot, /metrics shows the slots, each request's history row is its own, and a conversation's next turn
 goes back to the slot that holds it."""
+import io
 import json
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -26,6 +28,8 @@ args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
 fail = "--fail-window" in args        # #997: the first window over two slots fails
+pair_mode = args[args.index("--pair") + 1] if "--pair" in args else ""
+primed = {}
 STEP = 0.02
 CH = 32
 lines, stop = queue.Queue(), threading.Event()
@@ -39,6 +43,7 @@ def reader():
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
+      (" paired_prefill=1" if pair_mode else "") +
       (" slot_cache=1" if "--slotcache" in args else ""), flush=True)
 print("READY 4096 stop", flush=True)
 LONG = list(b"LONGREPLY")
@@ -87,10 +92,28 @@ while True:
             active[b][1] = 0
             stopped.add(b)
         continue
-    if line.startswith(("GEN ", "BGEN ")):
+    if line.startswith("BPAIR ") and pair_mode:
+        _, sa, sb, na, nb, a, b = line.split()
+        assert int(sa) != int(sb) and int(na) == len(a.split(",")) and int(nb) == len(b.split(","))
+        log.write(f"BPAIR {sa} {sb} {na} {nb}\n"); log.flush()
+        time.sleep(0.12)
+        if pair_mode == "skip":
+            print("BPAIR_SKIP", flush=True)
+        elif pair_mode == "error":
+            print("ERR BPAIR fixture error", flush=True)
+        else:
+            rows = [8, 8] if pair_mode == "partial" else [int(na)-1, int(nb)-1]
+            primed.update({int(sa): (a, rows[0]), int(sb): (b, rows[1])})
+            print(f"BPAIRED {rows[0]} {rows[1]}", flush=True)
+        continue
+    if line.startswith(("GEN ", "BGEN ", "BGENP ")):
         f = line.split()
-        slot = int(f[1]) if f[0] == "BGEN" else None
-        max_new = int(f[2] if f[0] == "BGEN" else f[1])
+        slot = int(f[1]) if f[0] != "GEN" else None
+        max_new = int(f[2] if slot is not None else f[1])
+        read_from = 0
+        if f[0] == "BGENP":
+            original, read_from = primed.pop(slot)
+            assert original == f[-1]
         ids = f[-1].split(",")
         if bytes(int(x) & 255 for x in ids).find(b"REFUSEME") >= 0:   # #1059: refused up front, then idle (no DONE)
             print("ERR refused: images are not enabled", flush=True)
@@ -101,7 +124,7 @@ while True:
         stop.clear()
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given = None
-        for q in range(CH, len(ids) - 1, CH):
+        for q in range(read_from + CH, len(ids) - 1, CH):
             time.sleep(STEP / 2)
             print(f"PP {q} {len(ids)} 1 1", flush=True)
             held = []
@@ -245,7 +268,7 @@ class PickSlot(unittest.TestCase):
 class ParallelService(unittest.TestCase):
     """The real StrataEngine and Service over HTTP, the fake engine behind them."""
 
-    def start(self, slots, fit=None, slot_cache=False, fail=False, reuse=False):
+    def start(self, slots, fit=None, slot_cache=False, fail=False, reuse=False, pair=""):
         import serve.server as server
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_strata.py"
@@ -256,6 +279,7 @@ class ParallelService(unittest.TestCase):
         extra += ["--slotcache"] if slot_cache else []
         extra += ["--fail-window"] if fail else []
         extra += ["--reuse"] if reuse else []
+        extra += ["--pair", pair] if pair else []
         with mock.patch.object(server.subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.engine = StrataEngine("strata", extra)
@@ -355,6 +379,137 @@ class ParallelService(unittest.TestCase):
         # never more than two in the slots at once (the fake logs how many were active at each admission)
         active = [int(x.split()[3]) for x in self.log.read_text().splitlines() if x.startswith("BGEN")]
         self.assertTrue(all(a <= 1 for a in active), active)
+
+    def wait_for_pair_state(self, predicate):
+        end = time.monotonic() + 3
+        while not predicate() and time.monotonic() < end:
+            time.sleep(0.005)
+        self.assertTrue(predicate())
+
+    def test_paired_http_handles_tokenization_skew_and_skips_wait_for_a_single(self):
+        self.start(2, pair="ok")
+        self.engine.PAIR_MIN_PROMPT = 24
+        self.engine.pair_wait_s = 5
+        preparing, resume = threading.Event(), threading.Event()
+        prepare = self.svc.prepare
+
+        def slow_tokenizer(messages, *args, **kwargs):
+            if messages[-1]["content"].startswith("delayed"):
+                preparing.set()
+                self.assertTrue(resume.wait(4))
+            return prepare(messages, *args, **kwargs)
+
+        with mock.patch.object(self.svc, "prepare", slow_tokenizer), ThreadPoolExecutor(2) as pool:
+            slow = pool.submit(self.message, "delayed " + "x" * 300, 2)
+            self.assertTrue(preparing.wait(3))
+            fast = pool.submit(self.message, "a short independent prompt " * 3, 2)
+            try:
+                self.wait_for_pair_state(lambda: self.engine._pair_waiter is not None)
+            finally:
+                resume.set()
+            for request in (slow, fast):
+                usage = request.result(timeout=4)["usage"]
+                self.assertEqual(usage["cache_read_input_tokens"], 0)
+                self.assertGreater(usage["input_tokens"], self.engine.PAIR_MIN_PROMPT)
+            # Pairing is enabled with a five-second window. A lone request is served immediately.
+            self.assertIn("usage", pool.submit(self.message, "one request " * 8, 2).result(timeout=2))
+        verbs = [line.split()[0] for line in self.log.read_text().splitlines()]
+        self.assertEqual(verbs, ["BPAIR", "BGENP", "BGENP", "GEN"])
+        self.assertEqual(self.engine.info["paired_prefill_batches"], 1)
+        self.assertGreater(self.engine.info["paired_prefill_tokens"], 300)
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_paired_responses_timing_follows_the_first_flushed_delta(self):
+        self.start(2, pair="ok")
+        self.svc.http_timing = True
+        self.engine.pair_short_first = True
+        self.engine.PAIR_MIN_PROMPT = 24
+        both = threading.Barrier(2)
+        original_prepare = self.svc.prepare
+
+        def prepare(*args, **kwargs):
+            both.wait(timeout=3)
+            return original_prepare(*args, **kwargs)
+
+        def send(text):
+            body = {"input": text, "stream": True, "max_output_tokens": 4}
+            req = urllib.request.Request(self.base + "/v1/responses", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=4) as stream:
+                return stream.read()
+
+        captured = io.StringIO()
+        with mock.patch.object(self.svc, "prepare", prepare), mock.patch.object(sys, "stderr", captured), ThreadPoolExecutor(2) as pool:
+            requests = [pool.submit(send, "private-fixture " * n) for n in (5, 7)]
+            for request in requests:
+                self.assertIn(b".delta", request.result(timeout=5))
+        records = [json.loads(line.split("http_timing ", 1)[1]) for line in captured.getvalue().splitlines()
+                   if line.startswith("[strata] http_timing ")]
+        self.assertEqual(sorted(row["slot"] for row in records), [0, 1])
+        prompt_lengths = [int(line.split()[2]) for line in self.log.read_text().splitlines() if line.startswith("BGENP ")]
+        self.assertEqual(prompt_lengths, sorted(prompt_lengths))
+        for row in records:
+            points = row["points"]
+            order = ("body_json", "render_start", "encode_start", "encode_done", "sse_headers", "pair_rendezvous",
+                     "bpair_write", "bpair_reply", "bgenp_flushed", "first_native_token", "first_sse_delta")
+            stamps = [points[k]["ms"] for k in order]
+            self.assertEqual(stamps, sorted(stamps))
+            self.assertNotIn("request_ended", points)
+            self.assertNotIn("private-fixture", json.dumps(row))
+
+    def paired_calls(self, action):
+        self.engine.PAIR_MIN_PROMPT = 31
+        self.engine.pair_short_first = True
+        self.engine.pair_wait_s = 1.5
+        self.engine._pair_http = 2  # these lower-level cancellation tests bypass the HTTP handlers
+        stop = threading.Event()
+
+        def generate(n, cancel=None):
+            return [t for t in self.engine.generate([n] * n, 2, {}, cancel or threading.Event())
+                    if t is not None]
+
+        with ThreadPoolExecutor(3) as pool:
+            a = pool.submit(generate, 278 if action == "partial" else 80, stop)
+            self.wait_for_pair_state(lambda: self.engine._pair_waiter is not None)
+            b = pool.submit(generate, 401 if action == "partial" else 91)
+            self.wait_for_pair_state(lambda: self.log.exists() and "BPAIR" in self.log.read_text())
+            if action == "cancel":
+                stop.set()
+            other = pool.submit(generate, 3)
+            for i, f in enumerate((a, b)):
+                if action == "error":
+                    with self.assertRaisesRegex(ValueError, "BPAIR fixture error"):
+                        f.result(timeout=4)
+                else:
+                    self.assertEqual(f.result(timeout=4), [] if i == 0 and action == "cancel" else list(b"ok"))
+            self.assertEqual(other.result(timeout=4), list(b"ok"))
+        self.assertFalse(any(self.engine.slot_busy))
+        self.assertFalse(self.engine._pair_slots)
+        self.assertEqual(self.engine.waiting, 0)
+        return [line.split()[0] for line in self.log.read_text().splitlines()]
+
+    def test_paired_cancel_releases_one_reservation_and_preserves_the_peer(self):
+        self.start(2, pair="ok")
+        verbs = self.paired_calls("cancel")
+        self.assertEqual(verbs.count("BGENP"), 1)
+        self.assertEqual(self.engine.info["paired_prefill_batches"], 1)
+
+    def test_paired_continuation_keeps_accounting_when_a_short_request_waits(self):
+        self.start(2, pair="partial")
+        verbs = self.paired_calls("partial")
+        self.assertEqual(verbs.count("BGENP"), 2)
+        self.assertNotIn("YIELD", verbs)
+        self.assertEqual(self.engine.info["paired_prefill_tokens"], 16)
+
+    def test_paired_skip_leaves_both_requests_and_control_usable(self):
+        self.start(2, pair="skip")
+        self.assertNotIn("BGENP", self.paired_calls("skip"))
+        self.assertEqual(self.engine.info["paired_prefill_batches"], 0)
+
+    def test_paired_error_fails_both_and_next_request_works(self):
+        self.start(2, pair="error")
+        self.assertNotIn("BGENP", self.paired_calls("error"))
+        self.assertEqual(self.engine.info["paired_prefill_tokens"], 0)
 
     def race(self, first, second, delay=0.15, max_tokens=64):
         """`first` sent, `second` after `delay` seconds; -> {text: (reply, seconds it took)}"""

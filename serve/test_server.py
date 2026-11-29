@@ -3047,6 +3047,19 @@ class SharingTheGpu(unittest.TestCase):
         self.assertEqual(self.req("/load", {}), (200, {"status": "loaded"}))
         self.assertEqual(self.engine.starts, 1)
 
+    def test_tokenizer_tables_touched_once_after_reload(self):
+        touched = []
+        self.svc.tok.touch_tables = lambda: touched.append(self.engine.alive())
+        self.svc.warm_tokenizer_on_load = True
+        self.svc.unload()
+        self.assertEqual(self.req("/load", {}), (200, {"status": "loaded"}))
+        self.assertEqual(self.req("/load", {}), (200, {"status": "loaded"}))
+        self.assertEqual(touched, [True])
+        self.svc.warm_tokenizer_on_load = False
+        self.svc.unload()
+        self.assertEqual(self.req("/load", {}), (200, {"status": "loaded"}))
+        self.assertEqual(touched, [True])
+
     def test_unload_refused_while_a_request_runs(self):
         with self.svc.fifo:
             self.assertEqual(self.svc.unload(), "busy")
@@ -4857,17 +4870,24 @@ class IncrementalPrompts(unittest.TestCase):
 
     def test_same_ids_as_a_full_encode_on_varied_conversations(self):
         import random
-        sys.path.insert(0, str(ROOT / "tools"))
-        from test_strata_tokenizer import conversation_prompts, load_tokenizer
-        toks = [("byte", ByteTokenizer())]
-        if load_tokenizer() is not None:
-            toks.append(("qwen35", load_tokenizer()))
+        from serve.test_detok import random_text, real_tokenizer, synthetic_tokenizer
+        toks = [("byte", ByteTokenizer()), ("synthetic-bpe", synthetic_tokenizer())]
+        if real_tokenizer() is not None:
+            toks.append(("qwen35", real_tokenizer()))
         for name, tok in toks:
             svc = Service(self.engine, tok, self.svc.template)
             for seed in range(3):
-                for what, prompt in conversation_prompts(self.svc.template, random.Random(seed)):
-                    with self.subTest(tokenizer=name, seed=seed, what=what):
-                        self.assertEqual(svc.prompts.encode(prompt), tok.encode(prompt, parse_special=True))
+                rng = random.Random(seed)
+                messages = [{"role": "system", "content": "Provide a short answer."}]
+                for turn in range(5):
+                    messages.append({"role": "user", "content": random_text(rng, 5)})
+                    # Branch the latest turn and then extend the original history.
+                    for suffix in ("", " corrected <think> e\u0301"):
+                        branch = messages[:-1] + [{**messages[-1], "content": messages[-1]["content"] + suffix}]
+                        prompt = svc.template.render(branch)
+                        with self.subTest(tokenizer=name, seed=seed, turn=turn, suffix=suffix):
+                            self.assertEqual(svc.prompts.encode(prompt), tok.encode(prompt, parse_special=True))
+                    messages.append({"role": "assistant", "content": random_text(rng, 3)})
 
     def test_a_tokenizer_without_resume_points_encodes_in_full(self):
         class Plain:

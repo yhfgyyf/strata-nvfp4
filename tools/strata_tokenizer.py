@@ -85,9 +85,12 @@ class Tokenizer:
             parts = m.split(" ")
             if len(parts) != 2:
                 raise ValueError("merge %d is not a pair: %r" % (i, m))
-            if parts[0] not in self.ids or parts[1] not in self.ids:
+            left, right = self.ids.get(parts[0]), self.ids.get(parts[1])
+            if left is None or right is None:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
-            self.ranks[(parts[0], parts[1])] = i
+            # Each piece already has one string in the vocabulary. Reusing it keeps
+            # the two halves of every rule from becoming separate resident strings.
+            self.ranks[(tokens[left], tokens[right])] = i
         self._re = regex.compile(QWEN35_PATTERN)
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
@@ -121,6 +124,13 @@ class Tokenizer:
         if not literals:
             return None
         return regex.compile("|".join(regex.escape(s) for s in sorted(literals, key=len, reverse=True)))
+
+    def touch_tables(self):
+        """Read the lookup tables after loading model weights has displaced Python heap pages."""
+        for token in self.tokens:
+            self.ids[token]
+        for rule in self.ranks:
+            self.ranks[rule]
 
     # -------------------------------------------------------------- constructors
     @classmethod
@@ -214,13 +224,27 @@ class Tokenizer:
 
     def _encode_plain(self, text: str) -> list[int]:
         out: list[int] = []
-        for piece in self._re.findall(text):
+        # BPE never merges across these regex pieces. Repeated words, digits and
+        # punctuation in a long prompt can reuse their IDs within this one encode.
+        pieces: dict[str, list[int]] = {}
+        # regex otherwise drops and reacquires the GIL while collecting each match. Two active
+        # HTTP tokenizers can spend longer handing it back and forth than matching these words.
+        # A very large unbroken message keeps concurrent matching so other requests can run.
+        for piece in self._re.findall(text, concurrent=len(text) > 262144):
+            cached = pieces.get(piece)
+            if cached is not None:
+                out.extend(cached)
+                continue
             mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
+            ids = []
             for tok in self._bpe(mapped):
                 i = self.ids.get(tok)
                 if i is None:
                     raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
-                out.append(i)
+                ids.append(i)
+            if len(piece) <= 64 and len(pieces) < 8192:
+                pieces[piece] = ids
+            out.extend(ids)
         return out
 
     def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:

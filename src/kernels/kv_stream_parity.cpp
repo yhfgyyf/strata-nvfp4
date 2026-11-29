@@ -211,6 +211,47 @@ bool run(int fmt) {
                 c.lookups ? 100.0 * (double) (c.lookups - c.misses) / (double) c.lookups : 0.0, (int) c.overflow, bad);
     if (c.overflow || c.calls != (uint64_t) batches || c.misses == 0 || c.misses >= c.lookups) ++bad;
 
+    // Rewind an evicted INT8 or K8V4 stream to a possibly partial page. Inside R every selected block must hit its
+    // identity slot, while R+1 and the original full length must go back through CLOCK. Repeat after a spill.
+    if (fmt == k::kKvInt8 || fmt == k::kKvHybrid) {
+        const int64_t R = n_slots * s.page_size;
+        for (int rewind = 0; rewind < 2; ++rewind) {
+            k::kv_stream_ensure_prefix(m, slots.attn(m.page_table), host.p, fmt, n_slots, s, nullptr);
+            for (const int64_t n_kv : {R - 1, R, R + 1, N}) {
+                const int count = k::kv_stream_max_group(n_slots, cap);
+                std::vector<int32_t> selected((size_t)count * cap), rows(count * k::kStepCount);
+                for (int t = 0; t < count; ++t) {
+                    const int64_t cells = n_kv - count + t + 1;
+                    const auto ids_t = selection(cells, cap, rng);
+                    std::copy(ids_t.begin(), ids_t.end(), selected.begin() + (size_t)t * cap);
+                    int32_t* row = rows.data() + t * k::kStepCount;
+                    row[k::kStepPos] = (int32_t)cells - 1; row[k::kStepNKv] = (int32_t)cells;
+                    row[k::kStepWidth] = (int32_t)cap; row[k::kStepNBid] = (int32_t)(cells / s.page_size);
+                }
+                ck(cudaMemcpy(ids, selected.data(), selected.size() * 4, cudaMemcpyHostToDevice), "rewind ids");
+                ck(cudaMemcpy(steps, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice), "rewind steps");
+                const auto before = k::kv_stream_counters(m);
+                k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, count, cap, s, nullptr);
+                for (int t = 0; t < count; ++t)
+                    k::qsa_decode_attn_batch(q + t * NH * D, ref.attn(ident), ids + t * cap, steps + t * k::kStepCount,
+                                             cap, s, scratch, out_ref + t * NH * D, 1, nullptr);
+                k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, count, nullptr);
+                const size_t bytes = (size_t)count * NH * D * sizeof(float);
+                ck(cudaMemcpy(a.data(), out_ref, bytes, cudaMemcpyDeviceToHost), "rewind reference");
+                ck(cudaMemcpy(b2.data(), out_str, bytes, cudaMemcpyDeviceToHost), "rewind stream");
+                int32_t identity = 0;
+                ck(cudaMemcpy(&identity, m.ctl + k::kKvIdentityPrefix, sizeof identity, cudaMemcpyDeviceToHost), "prefix flag");
+                const auto after = k::kv_stream_counters(m);
+                if (std::memcmp(a.data(), b2.data(), bytes) || after.overflow || identity != (n_kv <= R) ||
+                    after.calls != before.calls + 1 || (n_kv <= R && (before.lookups != after.lookups || before.misses != after.misses)) ||
+                    (n_kv > R && before.lookups == after.lookups)) {
+                    std::fprintf(stderr, "  %s rewind %d failed at %lld/%lld cells\n", name, rewind, (long long)n_kv, (long long)R);
+                    ++bad;
+                }
+            }
+        }
+    }
+
     // 4. a ring over the same host copy: blocks [b1 - R, b1) restored, read through `b % R`
     {
         const int64_t R = 1500, b1 = n_blocks, b0 = b1 - R;

@@ -164,6 +164,8 @@ struct PleIoOptions {
     /// Direct mode: the prompt path's batch readers (PleReader::set_batch_readers); -1 = STRATA_PLE_READERS, else 8
     /// (Windows; 0 on POSIX); 0 = off (a prompt's rows then go through the worker, as one ticket)
     int batch_readers = -1;
+    /// The caller will prepare the immutable direct-reader prefix after allocating the resident experts.
+    bool defer_resident_rows = false;
 };
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag `<windows.h>` into every
@@ -177,6 +179,10 @@ public:
 
     /// Open with an explicit I/O mode. The two-argument `open` below is the default (Direct).
     bool open(const std::string& gguf_path, std::string& err, const PleIoOptions& io);
+    /// Seed the direct FP8 row cache at model load from sorted little-endian uint32 logical row IDs.
+    /// All payload bytes are read from the open table using its physical shard map and existing readers.
+    bool warm_row_cache(const std::string& profile, std::string& err);
+    bool load_resident_rows(std::string& err);
 
     /// The split the plan asks for: `issue` as soon as the token id is known, `collect` just before layer 1
     /// needs the rows. `gather` is `issue` followed by `collect`. In Mmap mode `issue` only prefetches.
@@ -190,8 +196,11 @@ public:
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
 
-    /// Mapped F8_E4M3 only: all raw row occurrences in original order, with the same shard mapping.
+    /// Gather F8_E4M3 bytes in token-major order. Both I/O modes honor the checkpoint's logical shard ordering.
     bool gather_raw_fp8(const uint32_t* rows, size_t n_tokens, uint8_t* out, std::string& err);
+    /// The donor must remain open during this call. Independent direct queues can reuse
+    /// its cached raw rows when both readers address the same table in the same file.
+    bool gather_raw_fp8(const uint32_t* rows, size_t n_tokens, uint8_t* out, std::string& err, const PleTable* donor);
     float fp8_scale() const;
 
     /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.

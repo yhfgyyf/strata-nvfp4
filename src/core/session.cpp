@@ -1,5 +1,6 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#include "strata/core/lazy_host_kv.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
 
@@ -105,7 +106,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
-    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+    s.owned_qsa_states.reset(new QsaState[(size_t) g.n_qsa_layers()]());
+    s.qsa_states = s.owned_qsa_states.get();
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
@@ -113,8 +115,10 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
+                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0], 0, true) == 0) {
+            session_release(s);
             return 0;
+        }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
     s.moe_arena = take(moe_buffers_bytes(g, k));
@@ -129,11 +133,48 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 void session_release(SessionState& s) {
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
-            s.qsa_states[j].owns_rope = false;
+    if (s.qsa_states && s.qsa_alloc && s.qsa_states[s.qsa_ord0].lazy_host) cudaDeviceSynchronize();
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        auto& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.owns_rope) {
+            strata::kernels::rope_table_release(st.cos_tab);
+            st.owns_rope = false;
         }
+    }
+    if (s.owned_qsa_states) {
+        s.owned_qsa_states.reset();
+        s.qsa_states = nullptr;
+    }
+}
+
+bool session_ensure_host_kv(const SessionState& s, int64_t pos, int64_t count, std::string& err) {
+    if (s.qsa_alloc <= 0 || !s.qsa_states || !s.qsa_states[s.qsa_ord0].lazy_host) return true;
+    if (!strata::kernels::kv_prefix_fits(pos, count, s.max_cells)) {
+        err = "lazy host KV: invalid session extent";
+        return false;
+    }
+    const int64_t end = pos + count;
+    std::vector<std::pair<LazyHostKv*, int64_t>> grown;
+    for (int64_t layer = 0; layer < s.qsa_alloc; ++layer) {
+        auto* host = s.qsa_states[s.qsa_ord0 + layer].lazy_host.get();
+        if (!host || end <= host->covered()) continue;
+        if (grown.empty()) {
+            try {
+                grown.reserve(s.qsa_alloc);
+            } catch (const std::bad_alloc&) {
+                err = "lazy host KV: cannot allocate layer registration bookkeeping";
+                return false;
+            }
+        }
+        const int64_t previous = host->covered();
+        if (!host->ensure(end, err)) {
+            // No command for this request has been submitted. An existing graph can use only older bands.
+            for (auto [pool, extent] : grown) pool->trim(extent);
+            return false;
+        }
+        grown.emplace_back(host, previous);
+    }
+    return true;
 }
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
@@ -279,6 +320,7 @@ bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, Sessi
                     void* stream, std::string& err) {
     if (!gr.captured || gr.n != g.n_layers) { err = "session_replay: not captured"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
+    if (!session_ensure_host_kv(s,pos,1,err)) return false;
     stage_token(g, pos, pos_base, s);
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const cudaError_t e = cudaGraphLaunch(gr.execs[l], cs);
@@ -297,6 +339,7 @@ bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, 
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
+    if (!session_ensure_host_kv(s,pos,1,err)) return false;
     stage_token(g, pos, pos_base, s);
     for (int64_t l = 0; l < g.n_layers; ++l) {
         // `pre[l]` then `post[l]`, in the order `session_loop` uses.  The two are ordered on one stream, and
@@ -323,6 +366,7 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
+    if (!session_ensure_host_kv(s,pos,1,err)) return false;
     stage_token(g, pos, pos_base, s);
 
     // Four events PER LAYER rather than four reused ones: reusing them would need a synchronisation after
@@ -380,6 +424,7 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
     }
     if (k < 1 || k > 5) { err = "session_replay_stage_sweep: k must be 1..5"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
+    if (!session_ensure_host_kv(s,pos,1,err)) return false;
     stage_token(g, pos, pos_base, s);
 
     cudaEvent_t a, b;
@@ -420,6 +465,7 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
+    if (!session_ensure_host_kv(s,pos,1,err)) return false;
     stage_token(g, pos, pos_base, s);
     const int64_t n = g.n_layers;
     const size_t r_floats = (size_t) g.hc * (size_t) g.n_embd;
@@ -596,6 +642,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     // value, and that is exactly why the buffers are pinned and fixed."  `session_replay` calls `stage_token`;
     // `session_loop` did not.  **A single-token test cannot see a position that never advances** - which is why
     // the whole suite passed while a 20-token prompt rotated every token at position 0.
+    if (!session_ensure_host_kv(s,pos,1,err)) return false;
     stage_token(g, pos, pos_base, s);
 
     // ---- **THE TOKEN PATH ALLOCATES NOTHING (P2.T10, review finding H3).**
@@ -913,6 +960,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     ++tg.calls;
+    if (!session_ensure_host_kv(s,pos,1,err)) return false;
     stage_token(g, pos, pos_base, s);
     doorbell_reset(*s.db);
     const cudaError_t le = cudaGraphLaunch(tg.exec, cs);

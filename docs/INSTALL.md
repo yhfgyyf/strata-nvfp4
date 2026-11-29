@@ -18,7 +18,7 @@ sudo apt-get install -y build-essential python3.12 python3.12-venv git
 
 `setup.sh` creates a local `.venv` with the Python dependencies, CMake, Ninja and CPU-only PyTorch for export. It does not install or replace GPU drivers. To use another Python 3.12+ interpreter, set `STRATA_PYTHON=/path/to/python`.
 
-The complete checkpoint is 132.73GB. Generated expert weights are 67.95GB, dense weights 6.58GB, and MTP/image weights about 1.73GB. Allow about **230GB free disk space**, including dependencies and build files. Model files and generated data can be stored separately:
+The complete checkpoint is 132.73GB. The default packed installation also generates 67.95GB of expert weights, 6.58GB of dense weights and about 1.73GB of MTP/image weights. Allow about **230GB free disk space** for this installation, including dependencies and build files. Model files and generated data can be stored separately.
 
 ```bash
 ./setup.sh --source modelscope \
@@ -33,6 +33,21 @@ A read-only hardware/dependency check:
 ```
 
 Before the first installation, this may report missing CMake/Ninja. Normal setup installs them in `.venv`; alternatively, install the system `cmake ninja-build` packages.
+
+### Running from the original NVFP4 checkpoint with DFlash2
+
+On Linux, supply a compatible Strata DFlash2 draft pack to load the main experts, dense layers and PLE table from their original safetensors shards. The installer writes expert and dense tensor indexes and tokenizer metadata under `modelopt-metadata-direct/`. The native loader uploads dense tensors in bounded blocks and reads the PLE shard order, offsets and scale from the safetensors header and scalar. The checkpoint must remain accessible for the entire session. The `--raw-dense-loader memfd` option selects the Python loader, which stages the dense projections in an anonymous memory file.
+
+With direct PLE I/O, the optional engine setting `STRATA_PLE_RESIDENT_MIB` reserves an equal prefix of each of the 128 FP8 shards in host RAM at model load. The value is a total budget in MiB. The engine logs the actual bytes held, which both prompt readers share. With resident CPU experts, it loads the prefix and the optional row profile after allocating the expert cache, before accepting requests. The default budget is zero.
+
+`STRATA_PLE_LOCK_RESIDENT=1` keeps that prefix in physical RAM under memory pressure. The requested bytes must fit the process's memory-lock limit. The startup log reports how many bytes were locked.
+
+```bash
+./setup.sh --skip-download --model-dir /mnt/models/Qwen3.8-Flash-Next-NVFP4 \
+  --raw-dflash2 /mnt/models/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack \
+  --data-dir /mnt/Strata-data --config /mnt/Strata-data/raw-dflash2.json
+STRATA_CONFIG=/mnt/Strata-data/raw-dflash2.json ./service.sh start
+```
 
 ## Setup stages
 

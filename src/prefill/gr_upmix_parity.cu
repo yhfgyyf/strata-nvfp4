@@ -90,6 +90,36 @@ struct Outputs {
     ~Outputs() { cudaFree(mixed); cudaFree(bf); cudaFree(lo); cudaFree(h); }
 };
 
+bool check_images_only(const Inputs& in, const float* gated, Outputs& ref, Outputs& got, cudaStream_t stream) {
+    const size_t count = (size_t) in.T * N;
+    std::vector<uint16_t> a(count), b(count);
+    const uint16_t* reference[] = {ref.bf, ref.lo, ref.h};
+    uint16_t* candidate[] = {got.bf, got.lo, got.h};
+    auto compare = [&](auto run, const char* name) {
+        for (auto* dest : candidate)
+            if (!ck(cudaMemsetAsync(dest, 0xa5, count * sizeof(*dest), stream), name)) return false;
+        if (!run(ref.mixed, ref) || !run(nullptr, got) || !ck(cudaStreamSynchronize(stream), name)) return false;
+        for (int plane = 0; plane < 3; ++plane) {
+            if (!ck(cudaMemcpy(a.data(), reference[plane], count * sizeof(uint16_t), cudaMemcpyDeviceToHost), name) ||
+                !ck(cudaMemcpy(b.data(), candidate[plane], count * sizeof(uint16_t), cudaMemcpyDeviceToHost), name) || a != b) {
+                std::printf("FAIL %s T=%lld image=%d\n", name, (long long) in.T, plane);
+                return false;
+            }
+        }
+        return true;
+    };
+    return compare([&](float* mixed, Outputs& out) {
+        strata::prefill::gr_mix(in.d_R, gated, mixed, out.bf, in.T, stream, out.h, out.lo);
+        return true;
+    }, "gr_mix") && compare([&](float* mixed, Outputs& out) {
+        strata::prefill::gr_mix_r(in.d_R, in.d_rs, in.d_w, gated, mixed, out.bf, in.T, stream, out.h, out.lo);
+        return true;
+    }, "gr_mix_r") && compare([&](float* mixed, Outputs& out) {
+        return strata::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, mixed,
+                                         out.bf, out.h, in.T, stream, out.lo);
+    }, "gr_upmix");
+}
+
 // mixed[t][d] in FP64 from the same BF16 inputs (the exact result both GPU paths round)
 double exact_mixed(const Inputs& in, int64_t t, int d) {
     double s = 0.0;
@@ -147,6 +177,7 @@ int check(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T, u
     std::printf("%s T=%-6lld mixed max |diff| / max |value| %.2e, BF16 images differing %.4f%%; vs FP64 (sampled): "
                 "cuBLAS + mix %.2e, fused %.2e\n", bad ? "FAIL" : "ok  ", (long long) T, rel,
                 100.0 * (double) bf_diff / (double) n, ea / ev, eb / ev);
+    if ((T == 1 || T == 33 || T == 129 || T == 2048) && !check_images_only(in, gated, ref, got, st)) return 1;
     return bad ? 1 : 0;
 }
 
@@ -204,16 +235,20 @@ void bench(strata::prefill::Gemm& gm, cudaStream_t st, float* gated, int64_t T) 
 
 int main(int argc, char** argv) {
     const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
+    const bool images_only = argc > 1 && std::string(argv[1]) == "--attention-images";
     cudaStream_t st = nullptr;
     if (!ck(cudaStreamCreate(&st), "stream")) return 1;
     strata::prefill::Gemm gm;
     std::string err;
     if (!gm.init(st, 0, err)) { std::printf("FAIL: %s\n", err.c_str()); return 1; }
-    const int64_t Tmax = 32768;
+    const int64_t Tmax = images_only ? 2048 : 32768;
     float* gated = dalloc<float>((size_t) Tmax * D);
     int fails = 0;
     uint32_t seed = 101;
-    for (const int64_t T : {1, 7, 16, 31, 32, 33, 48, 63, 64, 65, 96, 126, 127, 128, 129, 600, 1000, 2048, 4099, 8192, 32768}) fails += check(gm, st, gated, T, seed++);
+    for (const int64_t T : {1, 7, 16, 31, 32, 33, 48, 63, 64, 65, 96, 126, 127, 128, 129, 600, 1000, 2048, 4099, 8192, 32768}) {
+        if (images_only && T != 1 && T != 33 && T != 129 && T != 2048) continue;
+        fails += check(gm, st, gated, T, seed++);
+    }
     if (do_bench) {
         std::printf("--bench: the hyper-connection read's up projection + mix (medians of 20 alternating runs)\n");
         for (const int64_t T : {2048, 8192, 32768}) bench(gm, st, gated, T);

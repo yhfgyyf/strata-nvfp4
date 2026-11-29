@@ -150,6 +150,12 @@ public:
         residency_[(size_t) layer * n_expert_ + new_expert] = old;
         old = kNotResident;
     }
+    /// Reconcile this cache's profile-era lookup with a complete, DMA-fenced single-device ownership table.
+    bool publish_residency(const std::vector<int32_t>& owners) {
+        if (owners.size() != residency_.size()) return false;
+        residency_ = owners;
+        return true;
+    }
 
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///

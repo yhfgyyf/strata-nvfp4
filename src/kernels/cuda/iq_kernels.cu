@@ -2041,6 +2041,55 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
     }
 }
 
+// NVFP4's FP16 prompt path: eight warps per block and adjacent half2 stores, without a
+// runtime type switch or a second global-memory pass for the tail scale. Keep the original
+// two FP16 roundings (block dequantization, then tail scaling) exactly.
+__device__ __forceinline__ void nvfp4_dequant_half2(const block_nvfp4* src, __half* dst, float scale, bool scaled) {
+    const int lane = threadIdx.x & 31;
+    const int sub = lane / 8, k = (2 * lane) & 15;
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const uint8_t a = src[b].qs[sub * 8 + (k & 7)];
+        const uint8_t c = src[b].qs[sub * 8 + ((k + 1) & 7)];
+        const int ca = k < 8 ? a & 15 : a >> 4;
+        const int cc = k < 8 ? c & 15 : c >> 4;
+        const float d = ue4m3_to_f32_half(src[b].d[sub]);
+        __half lo = __float2half((float) kvalues_fp4[ca] * d);
+        __half hi = __float2half((float) kvalues_fp4[cc] * d);
+        if (scaled) {
+            lo = __float2half(__half2float(lo) * scale);
+            hi = __float2half(__half2float(hi) * scale);
+        }
+        ((__half2*) (dst + b * 64))[lane] = __halves2half2(lo, hi);
+    }
+}
+
+__global__ void nvfp4_dequant_flat_f16_kernel(const block_nvfp4* __restrict__ src, __half* __restrict__ dst,
+                                             int64_t blocks, const float* __restrict__ scale) {
+    const int64_t i = (int64_t) blockIdx.x * 8 + threadIdx.x / 32;
+    if (i < blocks) nvfp4_dequant_half2(src + 4 * i, dst + 256 * i, scale ? *scale : 1.0f, scale != nullptr);
+}
+
+__global__ void nvfp4_dequant_gu_f16_kernel(const block_nvfp4* __restrict__ gate,
+                                           const block_nvfp4* __restrict__ up, __half* __restrict__ dst,
+                                           int64_t blocks, int64_t per_row, const float* __restrict__ tail) {
+    const int64_t i = (int64_t) blockIdx.x * 8 + threadIdx.x / 32;
+    if (i >= blocks) return;
+    const int parity = blockIdx.y;
+    const int64_t row = i / per_row, col = i % per_row;
+    nvfp4_dequant_half2((parity ? up : gate) + 4 * i,
+                        dst + ((2 * row + parity) * per_row + col) * 256,
+                        tail ? tail[parity] : 1.0f, tail != nullptr);
+}
+
+bool nvfp4_dequant_fast() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_NVFP4_DEQUANT_FAST");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
 // the types dq_dispatch dequantizes
 bool is_iq(int t) {
     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
@@ -2878,7 +2927,11 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
     if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
-    dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
+    if (t == 40 && nvfp4_dequant_fast() && ((uintptr_t) dst & 3) == 0)
+        nvfp4_dequant_flat_f16_kernel<<<(unsigned) ((n / 256 + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+            (const block_nvfp4*) src, (__half*) dst, n / 256, scale);
+    else
+        dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
     check("iq_dequant_f16");
 }
 
@@ -2912,8 +2965,12 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
     if (n_embd % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
     const int64_t per_row = n_embd / 256;
-    dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
-                                                                                           (__half*) dst, tail);
+    if (t == 40 && nvfp4_dequant_fast() && ((uintptr_t) dst & 3) == 0)
+        nvfp4_dequant_gu_f16_kernel<<<dim3((unsigned) ((n_ff * per_row + 7) / 8), 2), 256, 0, (cudaStream_t) stream>>>(
+            (const block_nvfp4*) gate, (const block_nvfp4*) up, (__half*) dst, n_ff * per_row, per_row, tail);
+    else
+        dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
+                                                                                               (__half*) dst, tail);
     check("iq_dequant_gu_f16");
 }
 
@@ -3544,17 +3601,115 @@ void native_expert_grouped_a16(const NativeExpertLayout& L, const unsigned long 
         return backend;
     }();
     const int backend = g_nvfp4_fused_override >= 0 ? g_nvfp4_fused_override : configured_backend;
+    static const int async_gu = [] {
+        const char* v = std::getenv("STRATA_NVFP4_GU_ASYNC");
+        const int mode = v ? std::atoi(v) : 0;
+        int device = 0; cudaDeviceProp properties{};
+        if ((mode == 2 || mode == 3) && (cudaGetDevice(&device) != cudaSuccess ||
+            cudaGetDeviceProperties(&properties, device) != cudaSuccess || properties.major != 8 || properties.minor != 9)) return 0;
+        return mode >= 1 && mode <= 3 ? mode : 0;
+    }();
+    static const int gu_groups = [] { const char* v = std::getenv("STRATA_NVFP4_GU_GROUPS"); return v && std::atoi(v) == 32 ? 32 : 8; }();
 #if !defined(__HIPCC__)
+    static const bool decode_sm89 = [] {
+        int device = 0;
+        cudaDeviceProp prop{};
+        return cudaGetDevice(&device) == cudaSuccess && cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
+               prop.major == 8 && prop.minor == 9;
+    }();
+    static const int staged_down = [] {
+        const char* v = std::getenv("STRATA_NVFP4_DOWN_ASYNC");
+        return v ? std::atoi(v) : 0;
+    }();
+    static const int staged_gu = [] {
+        const char* v = std::getenv("STRATA_NVFP4_DECODE_TC_GU");
+        return v ? std::atoi(v) : 0;
+    }();
+    static const int rounded_gu = [] {
+        const char* v = std::getenv("STRATA_NVFP4_DECODE_ROUND_GU");
+        return v ? std::atoi(v) : 0;
+    }();
+    static const bool two_features = env_on("STRATA_NVFP4_DECODE_TWO_FEATURES");
+    static const int fast_values = [] {
+        const char* v = std::getenv("STRATA_NVFP4_DECODE_FAST_VALUES");
+        const int mode = v ? std::atoi(v) : 0;
+        return mode >= 0 && mode <= 3 ? mode : 0;
+    }();
     if (backend != 0 && L.n_embd % 128 == 0 && L.n_ff % 64 == 0) {
-        if (g_exp_phase != 2 && backend == 2)
-            nvfp4_fused_gu_small_kernel<<<dim3((unsigned) (L.n_ff / 4), (unsigned) std::min<int64_t>(8, cap_groups)), 128, 0, s>>>(
+        const unsigned gy = (unsigned) std::min<int64_t>(backend == 4 ? 32 : gu_groups, cap_groups);
+        // Mode 2 uses the T1/T2/T4 shapes verified by dual-slot replay. Mode 3 also
+        // tries the T8 (80 routed entries) graph. Its live group sizes reside on device.
+        const bool async_shape = cap_entries == cap_groups &&
+                                 (cap_entries == 10 || cap_entries == 20 || cap_entries == 40);
+        const bool use_async = backend == 3 || backend == 8 || backend == 16 || (backend == 5 && async_shape) ||
+                               (backend == 2 && (async_gu == 1 || (async_gu >= 2 && async_shape) ||
+                                                (async_gu == 3 && cap_entries == 80)));
+        // T3 occurs when the paired verifier has unequal remaining rows across its two slots.
+        const bool decode_shape = cap_groups == cap_entries && (async_shape || cap_entries == 30 || cap_entries == 80);
+        const bool native_panels = L.n_embd == 2560 && L.n_ff == 640 &&
+            L.gu_row == (2560 / 64) * sizeof(block_nvfp4) && L.d_row == (640 / 64) * sizeof(block_nvfp4);
+        const bool custom_shape = backend == 2 && decode_sm89 && decode_shape;
+        const bool panel256 = backend == 13 || backend == 14 || (custom_shape && staged_gu == 2);
+        const bool panel512 = backend == 9 || backend == 10 || (custom_shape && staged_gu == 1);
+        const bool two_rows = backend == 19 || backend == 20 || (custom_shape && two_features);
+        const bool round_x = backend == 11 || backend == 12 || backend == 18 || two_rows ||
+                             (custom_shape && (rounded_gu == 1 || (rounded_gu == 2 && cap_entries <= 40)));
+        const bool fast_gu = backend == 15 || backend == 17 || backend == 18 || backend == 20 ||
+                             (custom_shape && (fast_values & 1));
+        const bool fast_down = (backend >= 16 && backend <= 18) || backend == 20 || (custom_shape && (fast_values & 2));
+        if (g_exp_phase != 2 && panel256 && native_panels)
+            nvfp4_fused_gu_staged_mma_kernel<256><<<dim3((unsigned) (L.n_ff / 32), (unsigned) cap_groups), 128, 18432, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, x, L, hidden);
+        else if (g_exp_phase != 2 && panel512 && native_panels)
+            nvfp4_fused_gu_staged_mma_kernel<512><<<dim3((unsigned) (L.n_ff / 32), (unsigned) cap_groups), 128, 38912, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, x, L, hidden);
+        else if (g_exp_phase != 2 && round_x && native_panels && decode_shape) {
+            const int rows = (int) (2 * fa / (L.n_embd * sizeof(float)));
+            nvfp4_group_round_activations<<<rows, 128, 0, s>>>(grp_start, n_groups, ent_tok, x, (int) L.n_embd, gate);
+            const dim3 grid((unsigned) (L.n_ff / (two_rows ? 8 : 4)), gy);
+            if (two_rows && fast_gu)
+                nvfp4_fused_gu_two_features_kernel<true><<<grid, 128, 9216, s>>>(
+                    grp_ptr, grp_start, n_groups, ent_tok, x, L, hidden, gate, rows);
+            else if (two_rows)
+                nvfp4_fused_gu_two_features_kernel<false><<<grid, 128, 9216, s>>>(
+                    grp_ptr, grp_start, n_groups, ent_tok, x, L, hidden, gate, rows);
+            else if (fast_gu)
+                nvfp4_fused_gu_small_kernel<true, true, true><<<grid, 128, 4608, s>>>(
+                    grp_ptr, grp_start, n_groups, ent_tok, x, L, hidden, gate, rows);
+            else
+                nvfp4_fused_gu_small_kernel<true, true><<<grid, 128, 4608, s>>>(
+                    grp_ptr, grp_start, n_groups, ent_tok, x, L, hidden, gate, rows);
+        }
+        else if (g_exp_phase != 2 && fast_gu && native_panels)
+            nvfp4_fused_gu_small_kernel<true, false, true><<<dim3((unsigned) (L.n_ff / 4), gy), 128, 4608, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, x, L, hidden);
+        else if (g_exp_phase != 2 && use_async && L.n_embd == 2560 && L.n_ff == 640)
+            nvfp4_fused_gu_small_kernel<true><<<dim3((unsigned) (L.n_ff / 4), gy), 128, 4608, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, x, L, hidden);
+        else if (g_exp_phase != 2 && (backend == 2 || backend == 3 || backend == 4 || backend == 5))
+            nvfp4_fused_gu_small_kernel<false><<<dim3((unsigned) (L.n_ff / 4), gy), 128, 0, s>>>(
                 grp_ptr, grp_start, n_groups, ent_tok, x, L, hidden);
         else if (g_exp_phase != 2)
             nvfp4_fused_gu_swiglu_kernel<<<dim3((unsigned) (L.n_ff / 64), (unsigned) cap_groups), 128, 0, s>>>(
                 grp_ptr, grp_start, n_groups, ent_tok, x, L, hidden);
-        if (g_exp_phase != 1)
-            nvfp4_fused_down_kernel<<<dim3((unsigned) (L.n_embd / 64), (unsigned) cap_groups), 128, 0, s>>>(
-                grp_ptr, grp_start, n_groups, ent_dst, hidden, L, out);
+        if (g_exp_phase != 1) {
+            const dim3 grid((unsigned) (L.n_embd / 64), (unsigned) cap_groups);
+            const bool stage = backend == 8 || backend == 9 || backend == 12 || backend == 14 ||
+                (backend >= 15 && backend <= 20) || (backend == 2 && decode_sm89 &&
+                ((staged_down == 1 && cap_entries == 80) || (staged_down == 2 && decode_shape)));
+            if (stage && fast_down && native_panels)
+                nvfp4_fused_down_kernel<true, true><<<grid, 128, 64 * L.d_row, s>>>(
+                    grp_ptr, grp_start, n_groups, ent_dst, hidden, L, out);
+            else if (fast_down && native_panels)
+                nvfp4_fused_down_kernel<false, true><<<grid, 128, 0, s>>>(
+                    grp_ptr, grp_start, n_groups, ent_dst, hidden, L, out);
+            else if (stage && native_panels)
+                nvfp4_fused_down_kernel<true><<<grid, 128, 64 * L.d_row, s>>>(
+                    grp_ptr, grp_start, n_groups, ent_dst, hidden, L, out);
+            else
+                nvfp4_fused_down_kernel<false><<<grid, 128, 0, s>>>(
+                    grp_ptr, grp_start, n_groups, ent_dst, hidden, L, out);
+        }
         check("native_expert_grouped_a16 fused");
         return;
     }
