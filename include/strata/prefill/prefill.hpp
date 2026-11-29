@@ -16,6 +16,7 @@
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -26,6 +27,8 @@ namespace strata::core { class PeerExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
 
 namespace strata::prefill {
+
+class PromptSuffix;
 
 struct PrefillStats {
     int64_t tokens = 0;
@@ -126,7 +129,50 @@ public:
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
-    bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    using BetweenChunks = std::function<bool(int64_t reached, double chunk_ms, std::string& err)>;
+    struct PeerService {
+        PromptSuffix* suffix;
+        std::function<bool()> active;
+        std::function<bool(std::string&)> step;
+        int layer_interval;
+        // A concurrent worker hands control back before invoking any callbacks on the shared service.
+        std::function<void()> before_callbacks{};
+        // run_concurrent restores this stream when the peer reports that it has finished decoding.
+        void* unrestricted_stream = nullptr;
+    };
+    /// Single-GPU serving can run other slots here once the current chunk and the next chunk's
+    /// PLE gather have finished. The callback is never invoked after the final chunk.
+    bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
+             const BetweenChunks& between = {}, const PeerService* peer = nullptr);
+    /// Run one prepared long continuation on an optional SM-limited stream, then return to the ordinary stream.
+    bool run_concurrent(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
+                        PeerService peer, void* compute_stream);
+
+    struct PromptSpan {
+        core::SessionState* state;
+        const int64_t* tokens;
+        int64_t count, pos;
+        int64_t tap_first = INT64_MAX;
+        std::function<bool(const float*, int64_t, int64_t, std::string&)> capture{};
+        int64_t route_first = INT64_MAX;
+        std::function<void(int64_t, const int32_t*, int64_t)> count_routes{};
+
+        // The caller supplies this lane's first physical row. The threshold is an absolute prompt position.
+        void observe_routes(int64_t layer, int64_t top_k, const int32_t* ids) const {
+            if (!count_routes || count <= 0 || route_first >= pos + count) return;
+            const int64_t skip = route_first > pos ? route_first - pos : 0;
+            count_routes(layer, ids + skip * top_k, (count - skip) * top_k);
+        }
+    };
+    /// One packed chunk on one GPU. Caller owns two disjoint session states and handles
+    /// checkpoints at their ends. Each optional tap sink receives only its lane. Both spans share the MoE sweep.
+    using PromptPair = std::array<PromptSpan, 2>;
+    bool run_pair(const PromptPair& spans, std::string& err);
+    /// A single loan covers this series. With lookahead, the next chunk's PLE rows
+    /// can land while the current chunk runs layers 2 onward. Both lanes stay parked.
+    bool run_pair_chunks(const std::vector<PromptPair>& chunks,
+                         const std::function<bool(const PromptPair&, std::string&)>& after,
+                         bool lookahead, std::string& err, const std::function<void()>& after_final_ple = {});
 
     const PrefillStats& stats() const { return stats_; }
 
@@ -139,6 +185,11 @@ public:
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
+
+    bool reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err);
+    int64_t tap_capacity() const { return tap_cap_; }
+    void set_tap_first(int64_t position) { tap_first_ = position; }
+    std::function<bool(const float*, int64_t, int64_t, std::string&)> on_taps;
 
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
     /// is still at that chunk's end (its stream synchronized; the last stage calls it just before `on_chunk`).  An
@@ -181,12 +232,22 @@ public:
     void set_cpu_pool(kernels::cpu::ExpertPool* pool);
 
 private:
+    std::vector<int> tap_layers_;
+    int64_t tap_first_ = 0, tap_cap_ = 0;
+    float* tap_dev_ = nullptr;
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                       bool owned_pages, bool src);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
-    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    struct PairLookahead;
+    struct WaveStage;
+    bool run_pair_wave(const PromptPair& spans, PairLookahead& look, int depth, int64_t rows, std::string& err);
+    bool run_pair_chunk(const PromptPair& spans, PairLookahead* look, std::string& err,
+                        const WaveStage* wave = nullptr);
+    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
+                  const BetweenChunks& between = {}, const PromptPair* pair = nullptr, PairLookahead* look = nullptr,
+                  const WaveStage* wave = nullptr, const PeerService* peer = nullptr);
     bool drain_pipeline(std::string& err);
 
     int64_t stage_lb_ = 0, stage_le_ = -1;

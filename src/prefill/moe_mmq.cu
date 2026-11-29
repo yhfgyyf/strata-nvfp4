@@ -186,6 +186,10 @@ __global__ void iota_kernel(int32_t* dst, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = (int32_t) i;
 }
+__global__ void subset_bounds_kernel(const int32_t* full, int32_t* subset, int n, int first, int last) {
+    const int e = threadIdx.x;
+    if (e <= n) subset[e] = min(max(full[e], first), last) - first;
+}
 
 #if defined(__HIPCC__)   // #820: only the HIP dense-MMQ path (Gemm::native_mmq) uses these two
 __global__ void f16_to_f32_kernel(const uint16_t* __restrict__ x, float* __restrict__ y, int64_t n) {
@@ -208,6 +212,9 @@ unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
 // (w: n pointers, each expert's weights where they lie - null: a.x + z x its stride, as gathered)
 void run_nvfp4_w4a8(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s, const void* const* w = nullptr,
                     int n = 0);
+bool w4a8_rows_supported();
+void run_w4a8_rows(ggml_backend_cuda_context& ctx, const mmq_args& args, cudaStream_t stream,
+                   const void* const* weights, int experts, const int32_t* token_rows);
 // mmq_q8_0_xp.cu: Q8_0 with the experts where they lie (w non-null)
 void run_q8_0_xp(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s, const void* const* w, int n);
 // mmq_nvfp4_w4a4.cu (the one unit built for 12xa): FP4 x FP4 and its activation quantizer, if this card runs it
@@ -229,6 +236,18 @@ constexpr int64_t kX2MinK = 2048;
 bool x2_mode();
 
 bool built() { return true; }
+
+bool w4a8_token_input() {
+#if defined(GGML_USE_HIP)
+    return false;
+#else
+    static const bool on = [] {
+        const char* value = std::getenv("STRATA_PREFILL_W4A8_TOKEN_INPUT");
+        return value && std::strcmp(value, "1") == 0 && nvfp4_mode() == Nvfp4Mode::W4A8 && w4a8_rows_supported();
+    }();
+    return on;
+#endif
+}
 
 Nvfp4Mode nvfp4_mode() {
     static const Nvfp4Mode m = [] {
@@ -428,6 +447,20 @@ void Context::run(const Product& p, void* stream) {
                         p.max_rows, p.max_rows};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
+#if !defined(GGML_USE_HIP)
+    if (p.y_rows && t == GGML_TYPE_NVFP4 && w4a8_token_input()) {
+        if (p.w_rows != 1280 || p.w_cols != 2560 || !p.ids || !p.bounds || p.y_count <= 0 ||
+            p.y_scale || p.n > kGatherGroupMax) {
+            std::fprintf(stderr, "prefill mmq: invalid W4A8 token-input gate/up product\n");
+            std::exit(1);
+        }
+        mmq_args token_args = a;
+        token_args.ncols_y = p.y_count;
+        run_w4a8_rows(ctx, token_args, s, p.w_ptrs, p.n, p.y_rows);
+        ck(cudaGetLastError(), "W4A8 gate/up token rows");
+        return;
+    }
+#endif
     if (p.y_rows != nullptr && !(p.w_ptrs != nullptr && t == GGML_TYPE_NVFP4 && x2_mode() && p.w_cols >= kX2MinK)) {
         std::fprintf(stderr, "prefill mmq: a row table needs an in-place w4a4x2 product\n");
         std::exit(1);
@@ -591,6 +624,43 @@ void down_row_scales(float* sd, const int32_t* bounds, int n, const float* tails
     if (nrows <= 0 || n <= 0) return;
     down_row_scales_kernel<<<blocks(nrows), 256, 0, (cudaStream_t) stream>>>(sd, bounds, n, tails, nrows);
     ck(cudaGetLastError(), "down_row_scales");
+}
+
+bool swiglu_down_bounded(Context& ctx, const Product& down, const float* gu, void* hq, int64_t capacity,
+                         const int32_t* host_relative, const int32_t* device_absolute, const float* const* tails,
+                         int64_t row0, float* sd, int32_t* subset_bounds, void* stream) {
+    if (down.n <= 0 || down.n > kGatherGroupMax || capacity <= 0 || down.type != GGML_TYPE_NVFP4 ||
+        nvfp4_mode() != Nvfp4Mode::W4A8 ||
+        down.w_cols != 640 || down.w_rows != 2560 || down.ld_dst != 2560 || down.y_scale || down.y_rows ||
+        !down.dst || !down.bounds || !down.ids || !host_relative || !device_absolute || !tails || !subset_bounds ||
+        !gu || !hq || !sd || host_relative[0] != 0 || host_relative[down.n] != down.total_rows) return false;
+    for (int e = 0; e < down.n; ++e) {
+        const int64_t rows = (int64_t) host_relative[e + 1] - host_relative[e];
+        if (rows < 0 || rows > capacity || (rows && !tails[e])) return false;
+    }
+    Product slice = down;
+    slice.xq = hq;
+    slice.bounds = subset_bounds;
+    // With GU overlaid on DOWN, the unconsumed GU is a packed prefix.
+    // Working backwards keeps each DOWN write beyond that prefix.
+    for (int end = down.n; end > 0;) {
+        int begin = end - 1;
+        while (begin > 0 && (int64_t) host_relative[end] - host_relative[begin - 1] <= capacity) --begin;
+        const int32_t first = host_relative[begin], last = host_relative[end];
+        if (first < last) {
+            slice.total_rows = last - first;
+            slice.dst = down.dst + (int64_t) first * down.ld_dst;
+            swiglu_quant(gu + (int64_t) first * 1280, hq, slice.total_rows, device_absolute + begin, end - begin,
+                         tails + begin, row0 + first, sd + first, stream);
+            // Keep the expert count, max_rows and expert index of each tile.
+            // The original MMQ stream-K partition and FP32 accumulation order then also stay the same.
+            subset_bounds_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(down.bounds, subset_bounds, down.n, first, last);
+            ck(cudaGetLastError(), "W4A8 subset bounds");
+            ctx.run(slice, stream);
+        }
+        end = begin;
+    }
+    return true;
 }
 
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream) {

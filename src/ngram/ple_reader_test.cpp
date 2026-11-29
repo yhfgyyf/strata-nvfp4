@@ -10,6 +10,7 @@
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/direct_file.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -138,8 +140,12 @@ uint32_t gguf_type_id(const char* name) {
 }
 
 // `claimed_rows` is the row count the header states; `rows` rows are actually written (equal unless a test lies)
-std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows, uint64_t claimed_rows = 0) {
-    const std::string path = dir + "/ple_format_selftest.gguf";
+std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows,
+                               uint64_t claimed_rows = 0, const std::vector<uint32_t>& shard_map = {}) {
+    const bool external = !shard_map.empty();
+    const std::string path = dir + (external ? "/ple_sharded_selftest.stidx" : "/ple_format_selftest.gguf");
+    const char* payload = "ple_sharded_selftest.bin";
+    constexpr uint64_t base = 4093;  // first row straddles pages; payload ends inside its last page
     std::ofstream out(path, std::ios::binary);
     if (!out) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return {}; }
     const auto le = [](auto value, int bytes) {
@@ -148,8 +154,8 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
         return s;
     };
     const auto str = [&](const char* s) { return le((uint64_t) std::strlen(s), 8) + std::string(s); };
-    const uint64_t n_kv = f.needs_scale ? 3 : 1;
-    std::string head = "GGUF" + le(3u, 4) + le(1ull, 8) + le(n_kv, 8);
+    const uint64_t n_kv = (f.needs_scale ? 3 : 1) + (external ? 4 : 0);
+    std::string head = (external ? "STRI" : "GGUF") + le(external ? 1u : 3u, 4) + le(1ull, 8) + le(n_kv, 8);
     head += str("general.architecture") + le(8u, 4) + str("strata-ple");
     if (f.needs_scale) {
         const float scale = 0.75f;
@@ -158,11 +164,24 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
         head += str("strata.ple.format") + le(8u, 4) + str("f8_e4m3");
         head += str("strata.ple.scale") + le(6u, 4) + le(sb, 4);       // 6 = FLOAT32
     }
+    if (external) {
+        head += str("strata.raw.data_file") + le(8u, 4) + str(payload);
+        head += str("strata.raw.data_offset") + le(10u, 4) + le(base, 8);
+        head += str("strata.ple.rows_per_shard") + le(10u, 4) + le(rows / shard_map.size(), 8);
+        head += str("strata.ple.shard_map") + le(9u, 4) + le(4u, 4) + le(shard_map.size(), 8);
+        for (uint32_t shard : shard_map) head += le(shard, 4);
+    }
     head += str("per_layer_token_embd.weight") + le(2u, 4);
     head += le((uint64_t) k::PLE_HEAD_DIM, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
     head += le(gguf_type_id(f.name), 4) + le(0ull, 8);
     while (head.size() % 32) head += '\0';
     out.write(head.data(), (std::streamsize) head.size());
+    if (external) {
+        out.close();
+        out.open(dir + "/" + payload, std::ios::binary);
+        std::vector<char> prefix(base, 'x');
+        out.write(prefix.data(), (std::streamsize) prefix.size());
+    }
     std::vector<uint8_t> r(f.row_bytes);
     for (uint32_t i = 0; i < rows; ++i) {
         expected_row(i, f.row_bytes, r.data());
@@ -170,6 +189,133 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
     }
     out.close();
     return out ? path : std::string();
+}
+
+void sharded_fp8_round_trip(const std::string& dir) {
+    const auto& f = k::ple_format_info(k::PleFormat::F8_E4M3);
+    constexpr uint32_t shard_rows = 67, n_rows = 3 * shard_rows;
+    const std::vector<uint32_t> order = {2, 0, 1};
+    const std::string path = write_format_table(dir, f, n_rows, 0, order);
+    const std::string payload = dir + "/ple_sharded_selftest.bin";
+    constexpr size_t tokens = 257;
+    std::vector<uint32_t> ids(tokens * k::PLE_N_HEADS);
+    std::mt19937 rng(31);
+    for (auto& id : ids) id = rng() % n_rows;
+    const uint32_t edges[] = {0, shard_rows, 2 * shard_rows - 1, 2 * shard_rows, n_rows - 1, n_rows, UINT32_MAX};
+    std::copy(std::begin(edges), std::end(edges), ids.begin());
+    std::vector<uint8_t> expected(ids.size() * f.row_bytes);
+    std::vector<float> decoded(expected.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+        uint8_t* raw = expected.data() + i * f.row_bytes;
+        const uint32_t id = ids[i];
+        if (id < n_rows) expected_row(order[id / shard_rows] * shard_rows + id % shard_rows, f.row_bytes, raw);
+        f.dequant(raw, 0.75f, decoded.data() + i * k::PLE_HEAD_DIM);
+    }
+    for (int readers : {-1, 0, 3}) {
+        k::PleTable table;
+        k::PleIoOptions opt;
+        opt.mode = readers < 0 ? k::PleIo::Mmap : k::PleIo::Direct;
+        opt.batch_readers = std::max(0, readers);
+        opt.max_inflight = 8;
+        opt.cache_rows = 128;
+        std::string err;
+        if (!table.open(path, err, opt)) { CHECK(false, "sharded open: %s", err.c_str()); continue; }
+        CHECK(table.fp8_scale() == 0.75f, "sharded scale");
+        std::vector<uint8_t> raw(expected.size(), 0xcc), concurrent(expected.size(), 0xcc);
+        bool other_ok = false;
+        std::thread other([&] {
+            std::string why;
+            other_ok = table.gather_raw_fp8(ids.data(), tokens, concurrent.data(), why);
+        });
+        const bool ok = table.gather_raw_fp8(ids.data(), tokens, raw.data(), err);
+        other.join();
+        CHECK(ok && other_ok && raw == expected && concurrent == expected, "sharded raw gather (readers %d): %s", readers, err.c_str());
+        std::vector<float> floats(decoded.size());
+        CHECK(table.gather_batch(ids.data(), tokens, floats.data(), err) &&
+              !std::memcmp(floats.data(), decoded.data(), decoded.size() * sizeof(float)), "sharded float batch: %s", err.c_str());
+        for (size_t i = 0; i < std::size(edges); ++i) {
+            table.read_row(ids[i], floats.data());
+            CHECK(!std::memcmp(floats.data(), decoded.data() + i * k::PLE_HEAD_DIM, k::PLE_HEAD_DIM * sizeof(float)), "sharded scalar %zu", i);
+        }
+        table.prefetch_rows(ids.data());
+        CHECK(table.gather_batch(ids.data(), 1, floats.data(), err) &&
+              !std::memcmp(floats.data(), decoded.data(), k::NG_N_EMBD * sizeof(float)), "sharded prefetch: %s", err.c_str());
+        CHECK(table.issue(ids.data()), "sharded token issue");
+        CHECK(!table.gather_raw_fp8(ids.data(), 1, raw.data(), err), "accepted a gather with a pending token");
+        if (readers > 0) {
+            // The long prompt uses another fd/queue while this short slot owns a token ticket.
+            k::PleTable suffix;
+            std::fill(raw.begin(), raw.end(), 255);
+            CHECK(suffix.open(path, err, opt) && suffix.gather_raw_fp8(ids.data(), tokens, raw.data(), err) &&
+                  raw == expected, "independent sharded suffix while a short token is in flight: %s", err.c_str());
+            opt.cache_rows = 0;
+            CHECK(suffix.open(path, err, opt), "open uncached sharded suffix: %s", err.c_str());
+            std::fill(raw.begin(), raw.end(), 255);
+            CHECK(suffix.gather_raw_fp8(ids.data(), tokens, raw.data(), err, &table) && raw == expected,
+                  "borrow from the shuffled short table with its ticket outstanding: %s", err.c_str());
+        }
+        CHECK(table.collect(floats.data(), err) &&
+              !std::memcmp(floats.data(), decoded.data(), k::NG_N_EMBD * sizeof(float)), "sharded collect: %s", err.c_str());
+    }
+    const std::string profile = dir + "/startup-rows.u32";
+    auto write_profile = [&](std::initializer_list<uint32_t> rows) {
+        std::ofstream out(profile, std::ios::binary);
+        for (uint32_t id : rows)
+            for (unsigned shift = 0; shift < 32; shift += 8) out.put(char((id >> shift) & 0xff));
+    };
+    for (int readers : {0, 2}) {
+        write_format_table(dir, f, n_rows, 0, order);
+        k::PleTable table;
+        k::PleIoOptions opt;
+        opt.cache_rows = 128;
+        opt.batch_readers = readers;
+        std::string err;
+        if (!table.open(path, err, opt)) { CHECK(false, "warm table open: %s", err.c_str()); continue; }
+        for (auto invalid : {std::initializer_list<uint32_t>{0, 0}, {2, 1}, {n_rows}, {}}) {
+            write_profile(invalid);
+            CHECK(!table.warm_row_cache(profile, err), "accepted invalid startup row profile");
+        }
+        write_profile({0, shard_rows, n_rows-1});
+        CHECK(table.warm_row_cache(profile, err), "startup row profile: %s", err.c_str());
+#if !defined(_WIN32)
+        std::filesystem::resize_file(payload, 4093);
+#endif
+        uint32_t period[] = {0, shard_rows, n_rows-1};
+        std::array<uint32_t, k::PLE_N_HEADS> selected{};
+        std::vector<uint8_t> wanted(selected.size() * f.row_bytes), got(wanted.size());
+        for (size_t i = 0; i < selected.size(); ++i) {
+            selected[i] = period[i%3];
+            expected_row(order[selected[i]/shard_rows]*shard_rows + selected[i]%shard_rows,
+                         f.row_bytes, wanted.data() + i*f.row_bytes);
+        }
+        CHECK(table.gather_raw_fp8(selected.data(), 1, got.data(), err) && got == wanted,
+              "preloaded FP8 rows changed across physical shards (%d readers): %s", readers, err.c_str());
+    }
+    std::filesystem::remove(profile);
+#if !defined(_WIN32)  // Windows holds the reader's file without write sharing
+    for (int readers : {2, 0}) {
+        write_format_table(dir, f, n_rows, 0, order);
+        k::PleTable table;
+        k::PleIoOptions opt;
+        opt.cache_rows = 0;
+        opt.batch_readers = readers;
+        std::string err;
+        CHECK(table.open(path, err, opt), "open before truncation: %s", err.c_str());
+        if (table.is_open()) {
+            std::filesystem::resize_file(payload, 4093);
+            std::vector<uint8_t> raw(expected.size());
+            CHECK(!table.gather_raw_fp8(ids.data(), tokens, raw.data(), err) && !err.empty(), "short direct batch reported success");
+            err.clear();
+            CHECK(!table.gather_raw_fp8(ids.data(), tokens, raw.data(), err) && !err.empty(), "short direct batch retry reported success");
+        }
+    }
+#endif
+    write_format_table(dir, f, n_rows, 0, {2, 2, 0});
+    k::PleTable invalid;
+    std::string err;
+    CHECK(!invalid.open(path, err) && !invalid.is_open(), "accepted duplicate shards");
+    std::filesystem::remove(path);
+    std::filesystem::remove(payload);
 }
 
 void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows) {
@@ -265,6 +411,80 @@ void all_formats_round_trip(const std::string& dir) {
     }
 }
 
+void deferred_resident_rows(const std::string& dir) {
+    constexpr uint32_t rows = 128 * 8, width = 160;
+    const std::string path = dir + "/ple_deferred_resident.bin";
+    if (!make_table(path, rows, width)) { CHECK(false, "cannot create deferred PLE table"); return; }
+    const char* old = std::getenv("STRATA_PLE_RESIDENT_MIB");
+    const bool had_budget = old != nullptr;
+    const std::string saved = old ? old : "";
+#if defined(_WIN32)
+    _putenv_s("STRATA_PLE_RESIDENT_MIB", "1");
+#else
+    setenv("STRATA_PLE_RESIDENT_MIB", "1", 1);
+#endif
+    ng::PleReader reader;
+    std::string err;
+    if (reader.open(path, HEADER, rows, 16, 0, err, false, width, true)) {
+        const uint32_t ids[] = {0, 7, 8, rows - 1};
+        std::array<uint8_t, std::size(ids) * width> first{}, warmed{}, expected{};
+        for (size_t i = 0; i < std::size(ids); ++i) expected_row(ids[i], width, expected.data() + i * width);
+        CHECK(reader.read_batch(ids, std::size(ids), first.data(), err) && first == expected &&
+              reader.snapshot().resident_hits == 0, "deferred prefix read before warmup: %s", err.c_str());
+        CHECK(reader.load_resident_rows(err) && reader.read_batch(ids, std::size(ids), warmed.data(), err) &&
+              warmed == expected && reader.snapshot().resident_hits == std::size(ids),
+              "deferred prefix read after warmup: %s", err.c_str());
+    } else { CHECK(false, "deferred PLE open: %s", err.c_str()); }
+    reader.close();
+#if defined(_WIN32)
+    _putenv_s("STRATA_PLE_RESIDENT_MIB", had_budget ? saved.c_str() : "");
+#else
+    if (had_budget) setenv("STRATA_PLE_RESIDENT_MIB", saved.c_str(), 1);
+    else unsetenv("STRATA_PLE_RESIDENT_MIB");
+#endif
+    std::filesystem::remove(path);
+}
+
+void borrowed_cache_rows(const std::string& dir) {
+    constexpr uint32_t rb = 160, n = 511;
+    const std::string path = dir + "/donor_same.bin", other = dir + "/donor_different.bin";
+    if (!make_table(path, n, rb) || !make_table(other, n, rb)) { CHECK(false, "write donor fixtures"); return; }
+    {
+        std::fstream f(other, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(HEADER);
+        f.put(char(0x7b)); // Different bytes at the same row, offset, length and geometry.
+    }
+    ng::PleReader donor, suffix;
+    std::string err;
+    auto open = [&](ng::PleReader& reader, const std::string& file, uint64_t cache) {
+        return reader.open(file, HEADER, n, 8, cache, err, true, rb) && reader.set_batch_readers(2, err);
+    };
+    CHECK(open(donor, path, 512) && open(suffix, path, 0), "open donor and suffix: %s", err.c_str());
+    const std::vector<uint32_t> warm{0, 153, n - 1};
+    std::vector<uint8_t> seed(warm.size() * rb);
+    CHECK(donor.read_batch(warm.data(), warm.size(), seed.data(), err), "warm donor: %s", err.c_str());
+    const auto before = donor.snapshot();
+    const std::vector<uint32_t> ids{0, 153, n - 1, 153, n, UINT32_MAX};
+    std::vector<uint8_t> bytes(ids.size() * rb, 0xff), expected(bytes.size()), row(rb);
+    for (size_t i = 0; i < ids.size(); ++i) if (ids[i] < n) expected_row(ids[i], rb, expected.data() + i * rb);
+    size_t published = 0;
+    CHECK(suffix.read_batch(ids.data(), ids.size(), bytes.data(), err, [&](size_t r) {
+        CHECK(r >= published && !std::memcmp(bytes.data(), expected.data(), r * rb), "borrowed prefix bytes");
+        published = r;
+    }, &donor), "read from donor: %s", err.c_str());
+    CHECK(bytes == expected && published == ids.size() && suffix.snapshot().reads == 0 &&
+          suffix.snapshot().cache_hits == 4 && suffix.cache_size() == 0, "borrowed rows issued physical reads");
+    CHECK(donor.snapshot().requests == before.requests && donor.snapshot().cache_hits == before.cache_hits &&
+          donor.cache_size() == warm.size(), "borrowing mutated donor stats or state");
+    const uint32_t zero = 0;
+    CHECK(open(suffix, other, 0) && suffix.read_batch(&zero, 1, row.data(), err, {}, &donor),
+          "different file donor fallback: %s", err.c_str());
+    CHECK(row[0] == 0x7b && suffix.snapshot().reads == 1 && !suffix.snapshot().cache_hits,
+          "equal-size foreign file supplied an incorrect cached row");
+    donor.close(); suffix.close();
+    std::filesystem::remove(path); std::filesystem::remove(other);
+}
+
 // row_bytes: ng::ROW_BYTES (90, IQ4_NL) is the production default; 110 (#296, OrcaRouter's Q5_0 PLE rows) is
 // run too, through the exact same generic row_bytes path -- nothing here is IQ4_NL-specific, so a second row
 // size run here is the correctness evidence for lifting ngram.cpp's "Q5_0 PLE requires --ple-io mmap" refusal.
@@ -273,6 +493,108 @@ int selftest(const std::string& dir, uint32_t rb) {
     const std::string path = dir + "/ple_reader_selftest_" + std::to_string(rb) + ".bin";
     if (!make_table(path, N, rb)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
     std::mt19937 rng(7);
+    {
+        // Test the exact insert/evict order, including a duplicated miss that must be reinserted
+        // after eviction within one request. read_batch looks up every hit before inserting misses.
+        std::array<std::vector<uint32_t>, 2> colliding;
+        auto bucket = [](uint32_t r) {
+            const uint64_t mixed = uint64_t(r) * 0x9E3779B97F4A7C15ull;
+            return (mixed ^ (mixed >> 29)) % 2;
+        };
+        for (uint32_t r = 0; colliding[0].size() < 14 || colliding[1].size() < 14; ++r)
+            colliding[bucket(r)].push_back(r);
+        std::array<std::vector<uint32_t>, 2> resident;
+        std::array<size_t, 2> next{};
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 16, 16, err, true, rb) && rd.set_batch_readers(2, err),
+              "collision oracle: %s", err.c_str());
+        for (int step = 0; step < 32; ++step) {
+            std::vector<uint32_t> ids{N, UINT32_MAX};
+            for (int i = 0; i < 14; ++i) {
+                ids.push_back(colliding[step % 2][(i + step) % 14]);
+                ids.push_back(colliding[(step + 1) % 2][(i + step) % 5]);
+            }
+            ids.push_back(colliding[step % 2][step % 14]);
+            if (step % 3 == 1) ids.resize(7);    // partly warm, with untouched entries surviving
+            std::vector<uint32_t> misses;
+            size_t hits = 0;
+            for (auto id : ids) if (id < N) {
+                const auto& set = resident[bucket(id)];
+                if (std::find(set.begin(), set.end(), id) != set.end()) ++hits;
+                else misses.push_back(id);
+            }
+            for (auto id : misses) {
+                const auto b = bucket(id);
+                auto& set = resident[b];
+                if (std::find(set.begin(), set.end(), id) != set.end()) continue;
+                if (set.size() < 8) set.push_back(id); else set[next[b]] = id;
+                next[b] = (next[b] + 1) % 8;
+            }
+            const auto before = rd.snapshot();
+            std::vector<uint8_t> bytes(ids.size()*rb, 0xcc), want(rb);
+            CHECK(rd.read_batch(ids.data(), ids.size(), bytes.data(), err), "collision oracle read: %s", err.c_str());
+            CHECK(rd.snapshot().cache_hits - before.cache_hits == hits &&
+                  rd.cache_size() == resident[0].size() + resident[1].size(), "cache state differs at step %d", step);
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (ids[i] < N) expected_row(ids[i], rb, want.data());
+                else std::fill(want.begin(), want.end(), 0);
+                CHECK(!std::memcmp(want.data(), bytes.data()+i*rb, rb), "cache bytes differ at step %d row %zu", step, i);
+            }
+        }
+    }
+    {
+        // A decode ticket can insert different rows into the same sets as an active batch.
+        // Both results and every ready() prefix must remain exact in either completion order.
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 16, 4096, err, true, rb) && rd.set_batch_readers(2, err),
+              "mixed ticket/batch open: %s", err.c_str());
+        std::vector<uint32_t> decode(4096), batch(8192);
+        for (size_t i = 0; i < batch.size(); ++i) {
+            batch[i] = uint32_t((i * 32771) % N);
+            if (i < decode.size()) decode[i] = i % 2 ? batch[i] : uint32_t((i * 10007) % N);
+        }
+        std::vector<uint8_t> bytes(decode.size() * rb), want(rb);
+        const auto ticket = rd.issue(decode.data(), decode.size(), bytes.data());
+        check_batch(rd, batch, N, rb, "mixed ticket/batch");
+        CHECK(rd.collect(ticket, err), "mixed ticket collect: %s", err.c_str());
+        for (size_t i = 0; i < decode.size(); ++i) {
+            expected_row(decode[i], rb, want.data());
+            CHECK(!std::memcmp(want.data(), bytes.data() + i * rb, rb), "mixed ticket row %zu", i);
+        }
+        CHECK(rd.cache_size() <= rd.cache_capacity(), "mixed ticket exceeds cache bound");
+    }
+    {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 64, 0, err, true, rb) && rd.set_batch_readers(2, err),
+              "open for physical page accounting: %s", err.c_str());
+        std::vector<uint32_t> rows{N - 1, N, UINT32_MAX, 0, 1, 0};
+        for (unsigned i = 0; i < 2048; ++i) {
+            rows.push_back(rng() % N);
+            rows.push_back(rows.back());
+        }
+        std::set<uint64_t> pages;
+        for (auto r : rows) if (r < N) {
+            const uint64_t off = HEADER + uint64_t(r) * rb;
+            pages.insert(off / ng::PAGE); pages.insert((off + rb - 1) / ng::PAGE);
+        }
+        std::vector<uint8_t> out(rows.size() * rb, 0xcc), want(rb);
+        CHECK(rd.read_batch(rows.data(), rows.size(), out.data(), err), "physical read_batch: %s", err.c_str());
+        const auto stats = rd.snapshot();
+        uint64_t expected_bytes = 0;
+        for (auto page : pages)
+            expected_bytes += std::min<uint64_t>(ng::PAGE, HEADER + uint64_t(N) * rb - page * ng::PAGE);
+        CHECK(stats.reads == pages.size() && stats.bytes == expected_bytes,
+              "physical reads/bytes %llu/%llu, expected %zu/%llu",
+              (unsigned long long) stats.reads, (unsigned long long) stats.bytes, pages.size(), (unsigned long long) expected_bytes);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i] < N) expected_row(rows[i], rb, want.data());
+            else std::fill(want.begin(), want.end(), 0);
+            CHECK(std::memcmp(want.data(), out.data() + i * rb, rb) == 0, "physical page scatter, row %zu", i);
+        }
+    }
     for (bool thr : {false, true})
     for (uint64_t cache : {0ull, 4096ull}) {
         for (uint32_t inflight : {1u, 8u, 64u}) {
@@ -492,6 +814,9 @@ int main(int argc, char** argv) {
         // ng::ROW_BYTES (90, IQ4_NL, production default) and 110 (#296, OrcaRouter's Q5_0 PLE rows) through the
         // same generic row_bytes path -- see the comment on selftest().
         all_formats_round_trip(dir);               // every format of k::ple_formats(), both readers, vs its dequantizer
+        sharded_fp8_round_trip(dir);
+        deferred_resident_rows(dir);
+        borrowed_cache_rows(dir);
         if (g_fail != 0) return 1;
         const int r90 = selftest(dir, ng::ROW_BYTES);
         const int r110 = selftest(dir, 110);

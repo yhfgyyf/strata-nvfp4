@@ -1,7 +1,8 @@
 // include/strata/ngram/ple_reader.hpp - plan v0.3 P2: the n-gram table read straight from the SSD.
 //
-// The table is 320,001,536 rows of 90 bytes (IQ4_NL, 26.8 GiB) or 160 (FP8 E4M3, 51.2 GB) and is never held in RAM: every row comes from an
-// unbuffered 4 KiB read (platform::DirectFile). A token needs 16 rows on 16 different pages, and all 16 depend
+// The table is 320,001,536 rows of 90 bytes (IQ4_NL, 26.8 GiB) or 160 (FP8 E4M3, 51.2 GB).
+// Missing rows use unbuffered 4 KiB reads (platform::DirectFile). STRATA_PLE_RESIDENT_MIB optionally keeps a
+// fixed prefix of each original FP8 shard in anonymous RAM from startup. A token needs 16 rows, and all 16 depend
 // on the token itself, so the only time to hide them is the embedding plus layer 0. Hence the split API:
 //
 //     Ticket t = reader.issue(rows, n, out_raw);    // as soon as the token id is known
@@ -30,7 +31,8 @@ inline constexpr uint32_t PAGE = 4096;
 
 struct ReaderStats {
     uint64_t requests = 0;        ///< rows asked for
-    uint64_t cache_hits = 0;      ///< rows served from the row cache
+    uint64_t cache_hits = 0;      ///< rows served from RAM
+    uint64_t resident_hits = 0;   ///< of those, rows already present at model load
     uint64_t dedup_rows = 0;      ///< rows that shared a page already being read in the same ticket
     uint64_t reads = 0;           ///< SSD read requests issued
     uint64_t bytes = 0;           ///< bytes read from the SSD
@@ -61,7 +63,10 @@ public:
     /// calls. false: the caller's thread does it (A/B arm).
     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES);
+              uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES,
+              bool defer_resident_rows = false);
+    /// Load the configured immutable prefix after other large startup allocations. Call before serving requests.
+    bool load_resident_rows(std::string& err);
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;
@@ -85,6 +90,10 @@ public:
     /// (r increasing, the last call r = n). The same bytes as `issue` + `collect`.
     bool read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std::string& err,
                     const std::function<void(size_t)>& ready = {});
+    /// Try the other open reader's existing row cache after local misses. Both readers must
+    /// remain open for the call. Its own queue, counters and replacement state stay independent.
+    bool read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std::string& err,
+                    const std::function<void(size_t)>& ready, const PleReader* donor);
 
     /// Keep the SSD awake while the table is in use (io_thread mode only; call after `open`): when no read has
     /// gone out for `period_ms`, the worker reads one page of the table, until `window_s` after the last `issue`.

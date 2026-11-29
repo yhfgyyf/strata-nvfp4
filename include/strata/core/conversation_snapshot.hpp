@@ -25,11 +25,20 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& state
                               int64_t upto, bool include_index, std::string& error);
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                              int64_t upto, bool include_index, std::string& error);
-// Diagnostic read-back after a synchronized restore. Uses 64 KiB of stack
-// workspace, compares authoritative bytes and resident draft-ring pages, and
-// fingerprints the authoritative payload only. Never changes model state.
+// After mutable_tail, the destination may only be used after immutable_prefix has completed from
+// the same, append-only source. It can instead be discarded by a full restore or a fresh prompt.
+enum class SlotCopyPart { full, mutable_tail, immutable_prefix };
+// Copies the same prefix and restores the destination's streaming/ring residency directly from
+// another live state. Both states belong to the current device and must be quiescent.
+bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
+                          int64_t upto, bool include_index, std::string& error,
+                          SlotCopyPart part = SlotCopyPart::full);
+enum class ResidentKvExtent { full_pages, committed_tokens };
+// Fingerprints the complete authoritative image. Restores check the full resident pages.
+// A live verifier can speculatively write the unused tail of the final resident page.
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
-                            int64_t upto, bool include_index, uint64_t& fingerprint, std::string& error);
+                            int64_t upto, bool include_index, uint64_t& fingerprint, std::string& error,
+                            ResidentKvExtent resident_extent = ResidentKvExtent::full_pages);
 // Disk save without a host copy: the layer's authoritative K/V as a streamed source (same bytes and metadata as
 // conversation_kv_save).  Caller synchronizes the device first and keeps the state untouched while it is read.
 bool conversation_kv_source(SessionKvSource& source, const QsaState& state, const ModelGeometry& g,
@@ -60,6 +69,11 @@ bool conversation_checkpoint_save(ConversationCheckpoint& checkpoint, const Sess
                                   const ModelGeometry& g, std::string& error);
 bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, SessionState& session,
                                      const ModelGeometry& g, std::string& error);
+// Copy the live prefix into another slot on this GPU. For a rewind, use the checkpoint's
+// recurrent and indexer state alongside the original slot's immutable K/V prefix.
+bool conversation_slot_copy(const SessionState& from, SessionState& to, const ModelGeometry& g,
+                            const std::vector<int32_t>& ids, const ConversationCheckpoint* at,
+                            std::string& error, SlotCopyPart part = SlotCopyPart::full);
 
 struct ConversationView {
     const std::vector<int32_t>& ids;

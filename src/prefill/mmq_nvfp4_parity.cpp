@@ -2,6 +2,9 @@
 //
 //     STRATA_PREFILL_NVFP4=w4a8|w4a4 mmq_nvfp4_parity pack/experts.bin [rows ...]
 //     STRATA_PREFILL_NVFP4=w4a8|w4a4 mmq_nvfp4_parity pack/experts.bin --group
+//     STRATA_PREFILL_NVFP4=w4a8 mmq_nvfp4_parity pack/experts.bin --down-scratch
+//     STRATA_PREFILL_NVFP4=w4a8 STRATA_PREFILL_W4A8_TOKEN_INPUT=1 mmq_nvfp4_parity pack/experts.bin --token-input
+//     STRATA_PREFILL_NVFP4=w4a8 STRATA_PREFILL_W4A8_TOKEN_INPUT=1 mmq_nvfp4_parity pack/experts.bin --bounded-hq
 //     STRATA_PREFILL_NVFP4=w4a8|w4a4 mmq_nvfp4_parity pack/experts.bin --layers [expert]
 //     STRATA_PREFILL_NVFP4=w4a8|w4a4 mmq_nvfp4_parity pack/experts.bin --real moe_input.bin layer
 //
@@ -18,11 +21,12 @@
 // Reported per product: relative Frobenius error and the worst element relative to the row's largest output.
 // 8-bit activations land near 0.5%; FP4 activations near 10% - the difference between the two modes.
 #include "strata/prefill/moe_mmq.hpp"
+#include "strata/prefill/mmq_group_scratch.hpp"
+#include "strata/prefill/mmq_ids_margin.hpp"
 
 #include "ggml.h"
 
 #include <cuda_runtime.h>
-#include <immintrin.h>
 
 #include <algorithm>
 #include <cmath>
@@ -43,7 +47,7 @@ void ck(cudaError_t e, const char* what) {
 }
 
 // one product: x [T, cols] times w [rows, cols]^T
-float half_round(float v) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_set_ss(v), 0))); }
+float half_round(float v) { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(v)); }
 
 int product(const uint8_t* w_host, int64_t rows, int64_t cols, int T, const char* what, std::mt19937& rng,
             const std::vector<float>* given = nullptr, double* rel_out = nullptr, double* rel16_out = nullptr,
@@ -82,11 +86,12 @@ int product(const uint8_t* w_host, int64_t rows, int64_t cols, int T, const char
     ck(cudaMalloc(&dq, mmq::q8_bytes(T, cols)), "xq");
     ck(cudaMalloc(&dys, T * sizeof(float)), "yscale");
     ck(cudaMalloc(&dd, (size_t) T * rows * sizeof(float)), "dst");
-    ck(cudaMalloc(&dids, T * sizeof(int32_t)), "ids");
+    const auto ids_count = mmq::mmq_ids_table_rows(T, T);
+    ck(cudaMalloc(&dids, ids_count * sizeof(int32_t)), "ids");
     ck(cudaMalloc(&dbounds, 2 * sizeof(int32_t)), "bounds");
     const int32_t bounds[2] = {0, T};
     ck(cudaMemcpy(dbounds, bounds, sizeof bounds, cudaMemcpyHostToDevice), "bounds");
-    mmq::iota(dids, T, nullptr);
+    mmq::iota(dids, ids_count, nullptr);
     mmq::quantize(dx, nullptr, dq, GGML_TYPE_NVFP4, cols, cols, T, nullptr, dys);
     mmq::Context ctx;
     mmq::Product p;
@@ -145,7 +150,8 @@ struct Err {
     double rel() const { return den > 0 ? std::sqrt(num / den) : 0; }
 };
 
-int group(const char* path) {
+int group(const char* path, bool check_scratch = false, bool check_token_input = false, bool check_hq = false,
+          bool concentrated = false) {
     constexpr int64_t N = 2560, FF = 640;
     constexpr int E = 20;
     constexpr size_t STRIDE = 2764816;                                 // one layer-0 blob in experts.bin
@@ -161,9 +167,24 @@ int group(const char* path) {
     std::mt19937 rng(5);
     std::uniform_int_distribution<int> cntd(0, 60);
     std::vector<int32_t> bounds(E + 1, 0);
+    constexpr int tokens = 97, top_k = 10;
+    std::vector<int32_t> source, slots;
+    std::vector<std::vector<int>> assignments(E);
+    if (check_token_input) {
+        // Ten distinct experts per token. Leave three empty, including one in the last group.
+        std::vector<int> active;
+        for (int e = 0; e < E; ++e) if (e % 7 != 3) active.push_back(e);
+        if (concentrated) active = {0, 1, 2, 4, 6, 8, 10, 14, 16, 18};
+        slots.resize(tokens * top_k);
+        for (int t = 0; t < tokens; ++t) {
+            std::shuffle(active.begin(), active.end(), rng);
+            for (int k = 0; k < top_k; ++k) assignments[active[k]].push_back(t * top_k + k);
+        }
+    }
     int maxA = 0, maxB = 0;
     for (int e = 0; e < E; ++e) {
-        const int c = (e % 7 == 3) ? 0 : cntd(rng);
+        const int c = check_token_input ? (int) assignments[e].size() : (e % 7 == 3) ? 0 : cntd(rng);
+        for (int i : assignments[e]) { slots[i] = (int32_t) source.size(); source.push_back(i / top_k); }
         bounds[e + 1] = bounds[e] + c;
         if (e < 16) maxA = std::max(maxA, c); else maxB = std::max(maxB, c);
     }
@@ -186,15 +207,144 @@ int group(const char* path) {
     ck(cudaMalloc(&dh, h.size() * 4), "h"); ck(cudaMemcpy(dh, h.data(), h.size() * 4, cudaMemcpyHostToDevice), "h");
     ck(cudaMalloc(&dgu, (size_t) T * 2 * FF * 4), "gu"); ck(cudaMemset(dgu, 0, (size_t) T * 2 * FF * 4), "gu");
     ck(cudaMalloc(&ddn, (size_t) std::max(nB, 1) * N * 4), "dn");
-    ck(cudaMalloc(&dxq, mmq::q8_bytes(T, N)), "xq"); ck(cudaMalloc(&dhq, mmq::q8_bytes(std::max(nB, 1), FF)), "hq");
-    ck(cudaMalloc(&dys, T * 4), "ys"); ck(cudaMalloc(&dhs, std::max(nB, 1) * 4), "hs");
-    ck(cudaMalloc(&dids, T * 4), "ids"); ck(cudaMalloc(&dbounds, (E + 1) * 4), "b"); ck(cudaMalloc(&drel, 5 * 4), "rel");
+    const int hrows = check_scratch ? T : std::max(nB, 1);
+    const auto ids_count = mmq::mmq_ids_table_rows(T, std::max(maxA, maxB));
+    ck(cudaMalloc(&dxq, mmq::q8_bytes(T, N)), "xq"); ck(cudaMalloc(&dhq, mmq::q8_bytes(hrows, FF)), "hq");
+    ck(cudaMalloc(&dys, T * 4), "ys"); ck(cudaMalloc(&dhs, hrows * 4), "hs");
+    ck(cudaMalloc(&dids, ids_count * sizeof(int32_t)), "ids"); ck(cudaMalloc(&dbounds, (E + 1) * 4), "b"); ck(cudaMalloc(&drel, 5 * 4), "rel");
     ck(cudaMemcpy(dbounds, bounds.data(), (E + 1) * 4, cudaMemcpyHostToDevice), "b");
     ck(cudaMemcpy(drel, relB.data(), 5 * 4, cudaMemcpyHostToDevice), "rel");
-    mmq::iota(dids, T, nullptr);
+    mmq::iota(dids, ids_count, nullptr);
     const bool fp4 = mmq::fp4_activations(GGML_TYPE_NVFP4);
     mmq::quantize(dx, nullptr, dxq, GGML_TYPE_NVFP4, N, N, T, nullptr, dys);
     mmq::Context ctx;
+    auto release = [&] {
+        cudaFree(dG); cudaFree(dD); cudaFree(dx); cudaFree(dh); cudaFree(dgu); cudaFree(ddn); cudaFree(dxq); cudaFree(dhq);
+        cudaFree(dys); cudaFree(dhs); cudaFree(dids); cudaFree(dbounds); cudaFree(drel);
+    };
+    if (check_scratch) {
+        if (mmq::nvfp4_mode() != mmq::Nvfp4Mode::W4A8 || !mmq::direct_ok(GGML_TYPE_NVFP4)) {
+            std::fprintf(stderr, "down-scratch check requires W4A8 with in-place support\n");
+            release();
+            return 77;
+        }
+        constexpr size_t guard = 64;
+        constexpr uint32_t sentinel = 0x5a5a5a5au;
+        const size_t output_elems = (size_t) T * N + 2 * guard;
+        float *allocation, *tails_dev;
+        ck(cudaMalloc(&allocation, output_elems * 4), "guarded DOWN");
+        ck(cudaMalloc(&tails_dev, E * 4 * sizeof(float)), "tails");
+        for (int e = 0; e < E; ++e)
+            ck(cudaMemcpy(tails_dev + 4 * e, all.data() + e * STRIDE + gub + db, 4 * sizeof(float),
+                          cudaMemcpyHostToDevice), "real tails");
+        int failures = 0;
+        int32_t* route_rows = nullptr;
+        int32_t* inverse_route = nullptr;
+        uint8_t* token_storage = nullptr;
+        const size_t token_bytes = mmq::q8_bytes(tokens, N);
+        if (check_token_input) {
+            if (!mmq::w4a8_token_input()) { std::fprintf(stderr, "W4A8 token input unavailable\n"); return 77; }
+            ck(cudaMalloc(&route_rows, T * sizeof(int32_t)), "routed token rows");
+            ck(cudaMemcpy(route_rows, source.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice), "routed token rows");
+            ck(cudaMalloc(&inverse_route, T * sizeof(int32_t)), "inverse route");
+            ck(cudaMemcpy(inverse_route, slots.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice), "inverse route");
+            ck(cudaMalloc(&token_storage, token_bytes + 512), "guarded token Q8_1");
+            ck(cudaMemset(token_storage, 0xaa, token_bytes + 512), "Q8_1 guards");
+            mmq::quantize(dx, route_rows, dxq, GGML_TYPE_NVFP4, N, N, T, nullptr, nullptr, inverse_route, top_k);
+            mmq::quantize(dx, nullptr, token_storage + 256, GGML_TYPE_NVFP4, N, N, tokens, nullptr);
+        }
+        const size_t bounded_bytes = mmq::q8_bytes(tokens, FF);
+        uint8_t* bounded_storage = nullptr;
+        int32_t* subset = nullptr;
+        if (check_hq) {
+            ck(cudaMalloc(&bounded_storage, bounded_bytes + 512), "guarded bounded Hq");
+            ck(cudaMemset(bounded_storage, 0xac, bounded_bytes + 512), "Hq guards");
+            ck(cudaMalloc(&subset, (mmq::kGatherGroupMax + 3) * sizeof(int32_t)), "group subset bounds");
+            ck(cudaMemset(subset, 0x5a, (mmq::kGatherGroupMax + 3) * 4), "subset bounds guards");
+        }
+        for (bool direct : {false, true}) {
+            std::vector<uint32_t> reference, scale_reference;
+            for (int variant = 0; variant < (check_hq ? 8 : check_token_input ? 4 : 2); ++variant) {
+                const bool alias = (variant & 1) != 0;
+                ck(cudaMemset(allocation, 0x5a, output_elems * 4), "set guards");
+                ck(cudaMemset(dhs, 0x5a, T * 4), "set scales");
+                float* out = allocation + guard;
+                for (int first : {0, 16}) {
+                    const int n = first ? 4 : 16, r0 = bounds[first], nr = bounds[first + n] - r0;
+                    const void* gp[16], *dp[16];
+                    const float* tails[16];
+                    for (int i = 0; i < n; ++i) {
+                        gp[i] = dG + (first + i) * gub;
+                        dp[i] = dD + (first + i) * db;
+                        tails[i] = tails_dev + 4 * (first + i);
+                    }
+                    int64_t offset = 0;
+                    if (!mmq::down_scratch_offset(r0, nr, T, 2 * FF, N, offset)) std::exit(2);
+                    mmq::Product gu;
+                    gu.w = gp[0]; gu.type = GGML_TYPE_NVFP4; gu.w_cols = N; gu.w_rows = 2 * FF;
+                    gu.expert_bytes = gub; gu.xq = dxq; gu.n = n; gu.bounds = dbounds + first; gu.ids = dids;
+                    gu.total_rows = T; gu.max_rows = first ? maxB : maxA; gu.ld_dst = 2 * FF;
+                    gu.w_ptrs = direct ? gp : nullptr; gu.dst = alias ? out + offset : dgu;
+                    if (variant & 2) { gu.xq = token_storage + 256; gu.y_rows = route_rows; gu.y_count = tokens; }
+                    ctx.run(gu, nullptr);
+                    void* qh = (variant & 4) ? bounded_storage + 256 : dhq;
+                    auto dn = gu;
+                    dn.w = dp[0]; dn.w_ptrs = direct ? dp : nullptr; dn.w_cols = FF; dn.w_rows = N;
+                    dn.expert_bytes = db; dn.xq = qh; dn.bounds = first ? drel : dbounds; dn.total_rows = nr;
+                    dn.dst = out + r0 * N; dn.ld_dst = N;
+                    dn.y_rows = nullptr; dn.y_count = 0;
+                    const float* group_gu = gu.dst + r0 * 2 * FF;
+                    if ((variant & 4) && nr > tokens) {
+                        const int32_t* host_relative = first ? relB.data() : bounds.data();
+                        if (concentrated && !direct && !first && variant == 4)
+                            failures += mmq::swiglu_down_bounded(ctx, dn, group_gu, qh, tokens - 1, host_relative,
+                                                                 gu.bounds, tails, r0, dhs + r0, subset + 1, nullptr);
+                        failures += !mmq::swiglu_down_bounded(ctx, dn, group_gu, qh, tokens, host_relative,
+                                                              gu.bounds, tails, r0, dhs + r0, subset + 1, nullptr);
+                    } else {
+                        mmq::swiglu_quant(group_gu, qh, nr, gu.bounds, n, tails, r0, dhs + r0, nullptr);
+                        ctx.run(dn, nullptr);
+                    }
+                }
+                std::vector<uint32_t> result(output_elems), scales(T);
+                ck(cudaMemcpy(result.data(), allocation, output_elems * 4, cudaMemcpyDeviceToHost), "read DOWN");
+                ck(cudaMemcpy(scales.data(), dhs, T * 4, cudaMemcpyDeviceToHost), "read scales");
+                failures += std::count(result.begin(), result.begin() + guard, sentinel) != guard ||
+                            std::count(result.end() - guard, result.end(), sentinel) != guard ||
+                            std::find(result.begin() + guard, result.end() - guard, sentinel) != result.end() - guard ||
+                            std::find(scales.begin(), scales.end(), sentinel) != scales.end();
+                if (variant) failures += result != reference || scales != scale_reference;
+                else { reference = std::move(result); scale_reference = std::move(scales); }
+            }
+        }
+        if (check_hq) {
+            uint8_t edges[512];
+            ck(cudaMemcpy(edges, bounded_storage, 256, cudaMemcpyDeviceToHost), "read bounded Hq prefix");
+            ck(cudaMemcpy(edges + 256, bounded_storage + bounded_bytes + 256, 256, cudaMemcpyDeviceToHost),
+               "read bounded Hq suffix");
+            uint32_t subset_edges[2];
+            ck(cudaMemcpy(subset_edges, subset, 4, cudaMemcpyDeviceToHost), "read subset prefix");
+            ck(cudaMemcpy(subset_edges + 1, subset + mmq::kGatherGroupMax + 2, 4, cudaMemcpyDeviceToHost), "read subset suffix");
+            failures += std::count(edges, edges + 512, static_cast<uint8_t>(0xac)) != 512 ||
+                        subset_edges[0] != sentinel || subset_edges[1] != sentinel;
+            std::printf("W4A8 bounded Hq: %zu vs %zu bytes, group rows %d + %d, capacity %d, concentrated=%d, failures=%d\n",
+                        bounded_bytes, mmq::q8_bytes(T, FF), rB, nB, tokens, (int) concentrated, failures);
+            cudaFree(bounded_storage); cudaFree(subset);
+        }
+        if (check_token_input) {
+            uint8_t bytes[512];
+            ck(cudaMemcpy(bytes, token_storage, 256, cudaMemcpyDeviceToHost), "read Q8_1 prefix");
+            ck(cudaMemcpy(bytes + 256, token_storage + 256 + token_bytes, 256, cudaMemcpyDeviceToHost), "read Q8_1 suffix");
+            failures += std::count(bytes, bytes + 512, static_cast<uint8_t>(0xaa)) != 512;
+            std::printf("W4A8 token input: %d distinct input slots, %d routed rows, Q8_1 footprint %zu vs %zu bytes\n",
+                        tokens, T, token_bytes, mmq::q8_bytes(T, N));
+            cudaFree(token_storage); cudaFree(route_rows); cudaFree(inverse_route);
+        }
+        cudaFree(allocation); cudaFree(tails_dev); release();
+        std::printf("W4A8 DOWN scratch: 2 ragged groups, %d+%d rows, gathered and in-place weights, "
+                    "byte comparison and guards: %s\n", rB, nB, failures ? "FAIL" : "PASS");
+        return failures != 0;
+    }
     for (int grp = 0; grp < 2; ++grp) {
         mmq::Product p;
         p.w = dG + (grp ? 16 * gub : 0); p.type = GGML_TYPE_NVFP4; p.w_rows = 2 * FF; p.w_cols = N; p.expert_bytes = gub;
@@ -214,8 +364,7 @@ int group(const char* path) {
     std::vector<float> gu((size_t) T * 2 * FF), dn((size_t) std::max(nB, 1) * N);
     ck(cudaMemcpy(gu.data(), dgu, gu.size() * 4, cudaMemcpyDeviceToHost), "gu");
     ck(cudaMemcpy(dn.data(), ddn, dn.size() * 4, cudaMemcpyDeviceToHost), "dn");
-    cudaFree(dG); cudaFree(dD); cudaFree(dx); cudaFree(dh); cudaFree(dgu); cudaFree(ddn); cudaFree(dxq); cudaFree(dhq);
-    cudaFree(dys); cudaFree(dhs); cudaFree(dids); cudaFree(dbounds); cudaFree(drel);
+    release();
 
     Err ea, eb, ed;
     std::vector<float> wf((size_t) 2 * FF * N), wd((size_t) N * FF);
@@ -332,6 +481,12 @@ int main(int argc, char** argv) {
     std::ifstream f(argv[1], std::ios::binary);
     if (!f.read((char*) blob.data(), (std::streamsize) blob.size())) { std::fprintf(stderr, "cannot read %s\n", argv[1]); return 2; }
     if (argc >= 3 && std::string(argv[2]) == "--group") return group(argv[1]);
+    if (argc >= 3 && std::string(argv[2]) == "--down-scratch") return group(argv[1], true);
+    if (argc >= 3 && std::string(argv[2]) == "--token-input") return group(argv[1], true, true);
+    if (argc >= 3 && std::string(argv[2]) == "--bounded-hq") {
+        const int regular = group(argv[1], true, true, true);
+        return regular ? regular : group(argv[1], true, true, true, true);
+    }
     if (argc >= 5 && std::string(argv[2]) == "--real") return real(argv[1], argv[3], std::atoi(argv[4]));
     if (argc >= 3 && std::string(argv[2]) == "--layers") return layers(argv[1], argc >= 4 ? std::atoi(argv[3]) : 7);
     const char* mode = std::getenv("STRATA_PREFILL_NVFP4");

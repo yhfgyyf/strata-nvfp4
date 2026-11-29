@@ -127,7 +127,7 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
         s = fmaf(x, sigm(g[j]), s);
     }
     s /= (float) HC;
-    mixed[i] = s;
+    if (mixed) mixed[i] = s;
     if (mixed16) {
         const uint16_t h = act16(s);
         mixed16[i] = h;
@@ -139,6 +139,7 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
 // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
 // the same bits, and R is not read back
 constexpr int GRW_PER = (N + 255) / 256;
+template<bool FixedRows>
 __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo,
                                                                const float* __restrict__ inj, int64_t inj_ld,
                                                                const float* __restrict__ w, float eps,
@@ -153,9 +154,11 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
     float v[GRW_PER];
     float ss = 0.0f;
-    int k = 0;
+    // One thread owns exactly ten elements at stride 256. A static trip
+    // count lets ptxas keep the ten residuals live across the reduction.
+    static_assert(N % 256 == 0);
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+    for (int k = 0, d = threadIdx.x; FixedRows ? k < GRW_PER : d < N; d += 256, ++k) {
         const float x = fmaf(bo[t * N + d], sc, r[d]);
         r[d] = x;
         v[k] = x;
@@ -163,9 +166,8 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
     }
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
-    k = 0;
 #pragma unroll
-    for (int d = threadIdx.x; d < N; d += 256, ++k) {
+    for (int k = 0, d = threadIdx.x; FixedRows ? k < GRW_PER : d < N; d += 256, ++k) {
         const float x = v[k] * rs * w[c * N + d];
         const uint16_t h = act16(x);
         xn16[xo + d] = h;
@@ -257,7 +259,7 @@ __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restr
         s = fmaf(xn[j], sigm(g[j]), s);
     }
     s /= (float) HC;
-    mixed[i] = s;
+    if (mixed) mixed[i] = s;
     if (mixed16) {
         const uint16_t h = act16(s);
         mixed16[i] = h;
@@ -351,11 +353,16 @@ __global__ void gdn_conv_l2_kernel(const float* __restrict__ hist, const float* 
         const int n = (int) (t1 - tb < 16 ? t1 - tb : 16);
         for (int j = 0; j < n; ++j) {   // (each thread reads back its own stored value)
             const float v = h[(tb + j) * C + c];
-            // gdn_l2_kernel as the compiler built it: the first xor step adds the partner's rounded square to an
-            // unrounded own one (an fma), the other steps are plain adds - spelled out so no contraction can differ
+            // SM89's standalone norm starts with FMUL, SHFL, FADD. Round
+            // both squares before the warp reduction to match its first sum.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+            float sq = warp_sum(__fmul_rn(v, v));
+#else
+            // On the original gfx11 path the first xor step contracts to an FMA.
             float sq = __fmaf_rn(v, v, __shfl_xor_sync(0xffffffffu, __fmul_rn(v, v), 16));
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) sq = __fadd_rn(sq, __shfl_xor_sync(0xffffffffu, sq, o));
+#endif
             if ((threadIdx.x & 31) == 0) part[j][threadIdx.x >> 5] = sq;
         }
         __syncthreads();
@@ -1958,7 +1965,7 @@ __global__ void __launch_bounds__(256) gr_upmix_kernel(const uint16_t* __restric
             s = fmaf(x, sigm(acc[c][i]), s);
         }
         s /= (float) HC;
-        mixed[t * N + d] = s;
+        if (mixed) mixed[t * N + d] = s;
         if (mixed16) mixed16[t * N + d] = act16(s);
         if (mixed_h) mixed_h[t * N + d] = hf(s);
     }
@@ -2093,7 +2100,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                 }
                 sm[0] /= (float) HC;
                 sm[1] /= (float) HC;
-                *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(sm[0], sm[1]);
+                if (mixed) *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(sm[0], sm[1]);
                 if (mixed16) {
                     const uint16_t h0 = act16(sm[0]), h1 = act16(sm[1]);
                     *reinterpret_cast<uint32_t*>(mixed16 + t * N + d) = (uint32_t) h0 | ((uint32_t) h1 << 16);
@@ -2199,9 +2206,15 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx) {
-    gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
-                                                                                      rs, xn16, xn16_lo,
-                                                                                      ldx > 0 ? ldx : D);
+    static const bool fixed = [] {
+        const char* value = std::getenv("STRATA_PREFILL_HC_REGISTERS");
+        const bool enabled = value && std::strcmp(value, "1") == 0;
+        if (enabled) std::fprintf(stderr, "prefill HC: fixed-trip residual write and norm\n");
+        return enabled;
+    }();
+    auto kernel = fixed ? gr_write_norm_rs_kernel<true> : gr_write_norm_rs_kernel<false>;
+    kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
+                                                                  rs, xn16, xn16_lo, ldx > 0 ? ldx : D);
     check("gr_write_norm_rs");
 }
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,

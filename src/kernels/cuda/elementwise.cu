@@ -363,6 +363,42 @@ __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const
     }
 }
 
+__global__ void doorbell_publish_compact_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
+                                               const int32_t* __restrict__ res, int ne, int nt, int dim, int k,
+                                               float* x_out, int32_t* ids_out, uint32_t* seq, uint32_t ring) {
+    __shared__ unsigned misses;
+    if (threadIdx.x == 0) misses = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < nt * k; i += blockDim.x) {
+        const int id = ids[i];
+        ids_out[i] = id;
+        if (!res || id < 0 || id >= ne || res[id] < 0) atomicOr(&misses, 1u << (i / k));
+    }
+    __syncthreads();
+    for (int t = 0; t < nt; ++t)
+        if (misses & (1u << t))
+            for (int i = threadIdx.x; i < dim; i += blockDim.x) x_out[t * dim + i] = x[t * dim + i];
+    if (misses || (int) threadIdx.x < nt * k) __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile uint32_t*) seq = ring;
+#if defined(__HIPCC__)
+        __threadfence_system();
+#endif
+    }
+}
+
+void doorbell_publish_compact(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert,
+                              int n_tokens, int n_embd, int k, float* x_out, int32_t* ids_out,
+                              uint32_t* d_seq, uint32_t ring, void* stream) {
+    if (n_tokens <= 0 || n_tokens > 8 || k <= 0) {
+        std::fprintf(stderr, "doorbell_publish_compact: unsupported token window\n"); std::exit(1);
+    }
+    doorbell_publish_compact_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(
+        x, ids, d_res, n_expert, n_tokens, n_embd, k, x_out, ids_out, d_seq, ring);
+    check_launch("doorbell_publish_compact");
+}
+
 void doorbell_publish_value(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k,
                             float* x_out, int32_t* ids_out, float* weights_out, uint32_t* d_seq, uint32_t value,
                             void* stream) {

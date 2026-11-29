@@ -1,17 +1,27 @@
 // src/ngram/ple_reader.cpp - see include/strata/ngram/ple_reader.hpp.
 #include "strata/ngram/ple_reader.hpp"
+#include "ple_linux_ring.hpp"
+#include "ple_resident_rows.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <thread>
 #include <unordered_map>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 namespace strata::ngram {
 
@@ -33,6 +43,17 @@ constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 
+struct ThreadFaults {
+    long minor = -1, major = -1;
+    static ThreadFaults sample() {
+#if defined(__linux__)
+        rusage usage{};
+        if (getrusage(RUSAGE_THREAD, &usage) == 0) return {usage.ru_minflt, usage.ru_majflt};
+#endif
+        return {};
+    }
+};
+
 /// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
 struct RowCache {
     uint64_t sets = 0;
@@ -41,12 +62,34 @@ struct RowCache {
     std::vector<uint8_t> data;      // sets * WAYS * rb
     std::vector<uint8_t> next;      // per-set replacement pointer
     uint64_t used = 0;
+    // Same sets and replacement order, with payload slots allocated contiguously as rows arrive.
+    // In a cold, sparse cache this touches only occupied bytes of the reserved payload.
+    struct Entry { uint32_t key, payload_slot; };
+    std::unique_ptr<Entry[]> entries;
+    std::unique_ptr<uint8_t[]> payload;
+    bool compact = false;
+    bool prepare_pages = false, metadata_prepared = false;
+    size_t prepared_rows = 0;
 
-    void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
+    void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES, int mode = 0) {
         sets = rows / WAYS;
         rb = row_bytes;
-        keys.assign(sets * WAYS, EMPTY);
-        data.assign(sets * WAYS * rb, 0);
+        const uint64_t slots = sets * WAYS;
+        compact = mode > 0 && slots > 0 && slots <= UINT32_MAX;
+        prepare_pages = compact && mode >= 2;
+        metadata_prepared = false;
+        prepared_rows = 0;
+        if (compact) {
+            std::vector<uint32_t>().swap(keys);
+            std::vector<uint8_t>().swap(data);
+            entries.reset(new Entry[slots]);         // next[set] guards all uninitialized slots
+            payload.reset(new uint8_t[slots * rb]); // every slot is fully written before a hit
+        } else {
+            entries.reset();
+            payload.reset();
+            keys.assign(slots, EMPTY);
+            data.assign(slots * rb, 0);
+        }
         next.assign(sets, 0);
         used = 0;
     }
@@ -54,16 +97,74 @@ struct RowCache {
         uint64_t x = r * 0x9E3779B97F4A7C15ull;
         return x ^ (x >> 29);
     }
+    // Called only by read_batch, after its disk workers start. The allocations stay fixed for the
+    // table's lifetime; prefaulting changes neither row contents nor the state observed by ticket readers.
+    size_t prepare(size_t occupied, size_t pages) {
+#if defined(__linux__) && defined(MADV_POPULATE_WRITE)
+        static const size_t os_page = (size_t) sysconf(_SC_PAGESIZE);
+        if (!prepare_pages || !os_page || os_page == SIZE_MAX) return 0;
+        auto populate = [&](void* address, size_t bytes) -> size_t {
+            const uintptr_t first = (uintptr_t(address) + os_page - 1) / os_page * os_page;
+            const uintptr_t end = (uintptr_t(address) + bytes) / os_page * os_page;
+            if (end <= first) return 0;
+            return madvise(reinterpret_cast<void*>(first), end - first, MADV_POPULATE_WRITE) == 0 ? end - first : 0;
+        };
+        size_t populated = 0;
+        const size_t slots = size_t(sets) * WAYS;
+        const size_t meta_bytes = slots * sizeof(Entry);
+        // Only a large random request is likely to use almost every metadata page.
+        if (!metadata_prepared && pages >= 4 * ((meta_bytes + os_page - 1) / os_page)) {
+            populated = populate(entries.get(), meta_bytes);
+            metadata_prepared = populated > 0;
+        }
+        const size_t first = std::max(occupied, prepared_rows);
+        const size_t end = occupied + std::min(pages, slots - occupied);
+        if (end > first) {
+            const size_t newly_populated = populate(payload.get() + first * rb, (end - first) * rb);
+            if (newly_populated) prepared_rows = end;
+            populated += newly_populated;
+        }
+        return populated;
+#else
+        (void) occupied;
+        (void) pages;
+        return 0;
+#endif
+    }
+    const Entry* compact_find(uint64_t set, uint32_t row) const {
+        const uint32_t count = std::min<uint32_t>(next[set], WAYS);
+        const Entry* bucket = entries.get() + set * WAYS;
+        for (uint32_t w = 0; w < count; ++w)
+            if (bucket[w].key == row) return bucket + w;
+        return nullptr;
+    }
     const uint8_t* find(uint32_t row) const {
-        if (sets == 0) return nullptr;
+        if (sets == 0 || row == EMPTY) return nullptr;
         const uint64_t s = mix(row) % sets;
+        if (compact) {
+            const Entry* hit = compact_find(s, row);
+            return hit ? payload.get() + uint64_t(hit->payload_slot) * rb : nullptr;
+        }
         for (uint32_t w = 0; w < WAYS; ++w)
             if (keys[s * WAYS + w] == row) return &data[(s * WAYS + w) * rb];
         return nullptr;
     }
     void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0 || find(row) != nullptr) return;
+        if (sets == 0 || row == EMPTY) return;
         const uint64_t s = mix(row) % sets;
+        if (compact) {
+            if (compact_find(s, row)) return;
+            // next is the occupied count through the first fill. After that, [WAYS, 2*WAYS)
+            // stores a full bucket and the same next victim as the legacy round robin.
+            const uint32_t state = next[s];
+            Entry& dst = entries[s * WAYS + state % WAYS];
+            if (state < WAYS) dst.payload_slot = (uint32_t) used++;
+            dst.key = row;
+            next[s] = (uint8_t) (state < WAYS ? state + 1 : WAYS + ((state + 1) % WAYS));
+            std::memcpy(payload.get() + uint64_t(dst.payload_slot) * rb, bytes, rb);
+            return;
+        }
+        if (find(row) != nullptr) return;
         uint32_t w = next[s];
         next[s] = (uint8_t) ((w + 1) % WAYS);
         if (keys[s * WAYS + w] == EMPTY) ++used;
@@ -100,6 +201,7 @@ struct BatchJobs {
     uint32_t rb = 0;
     uint64_t table_offset = 0;
     const uint64_t* off = nullptr;
+    const uint32_t* order = nullptr;              // optional physical-disk order when no prefix callback is needed
     const uint32_t* begin = nullptr;
     const uint32_t* uses = nullptr;
     size_t n_jobs = 0;
@@ -112,14 +214,50 @@ struct BatchJobs {
 /// A batch reader: its own handle (completions to its own port) and read buffers.
 struct BatchReader {
     DirectFile file;
+#if defined(STRATA_PLE_LINUX_RING)
+    std::unique_ptr<LinuxPageRing> ring;
+#endif
     uint8_t* slab = nullptr;                      // depth slots of a page
     std::vector<uint32_t> slot_job;
     std::vector<double> issued;
     std::vector<float> lat;                       // read latencies of the current request
     uint64_t bytes = 0;
     uint64_t reads = 0;
+    double first_us = 0, last_us = 0;
     std::string error;
     std::thread th;
+
+    bool ring_active() const {
+#if defined(STRATA_PLE_LINUX_RING)
+        return bool(ring);
+#else
+        return false;
+#endif
+    }
+    uint8_t* pages() const {
+#if defined(STRATA_PLE_LINUX_RING)
+        if (ring) return ring->slab();
+#endif
+        return slab;
+    }
+    bool submit(uint64_t offset, uint32_t slot, std::string& err) {
+#if defined(STRATA_PLE_LINUX_RING)
+        if (ring) return ring->queue(offset, slot, err);
+#endif
+        return file.submit(offset, slab + size_t(slot) * PAGE, PAGE, slot, err);
+    }
+    int wait(Completion* out, int max, std::string& err) {
+#if defined(STRATA_PLE_LINUX_RING)
+        if (ring) {
+            const int n = ring->wait(out, max, err);
+            if (n < 0) ring.reset();
+            return n;
+        }
+#else
+        (void) err;
+#endif
+        return file.wait(out, max, -1);
+    }
 };
 
 }  // namespace
@@ -142,6 +280,7 @@ struct PleReader::Impl {
     std::unordered_map<uint32_t, TicketState> tickets;
     uint32_t next_ticket = 1;
     RowCache cache;
+    std::shared_ptr<const PleResidentRows> resident;
     ReaderStats stats;
     size_t ring_pos = 0;
     double delay_us = 0;
@@ -171,9 +310,10 @@ struct PleReader::Impl {
     uint64_t bgen = 0;
     unsigned bactive = 0;
     bool bstop = false;
+    bool batch_trace = false;
     BatchJobs* bcur = nullptr;
     // the request's scratch, kept between requests
-    std::vector<uint32_t> b_missed, b_ent, b_job_of, b_begin, b_cur, b_uses;
+    std::vector<uint32_t> b_missed, b_ent, b_job_of, b_begin, b_cur, b_uses, b_order;
     std::vector<uint64_t> b_off, b_map;
 
     void reader_loop(BatchReader& r, uint64_t seen) {   // `seen`: the request count when the reader was made
@@ -192,6 +332,7 @@ struct PleReader::Impl {
 
     /// One reader's share of a request: jobs from the shared counter, `batch_depth` in flight, until none is left.
     void run_reads(BatchReader& r, BatchJobs& b) {
+        if (batch_trace) r.first_us = now_us();
         uint32_t live = 0;
         auto fail = [&](const std::string& e) {
             if (r.error.empty()) r.error = e;
@@ -201,30 +342,34 @@ struct PleReader::Impl {
         };
         auto go = [&](uint32_t s) {
             if (b.failed.load()) return;
-            const size_t j = b.next.fetch_add(1);
-            if (j >= b.n_jobs) return;
+            const size_t ordinal = b.next.fetch_add(1);
+            if (ordinal >= b.n_jobs) return;
+            const size_t j = b.order ? b.order[ordinal] : ordinal;
             r.slot_job[s] = (uint32_t) j;
             r.issued[s] = now_us();
             std::string e;
-            if (!r.file.submit(b.off[j], r.slab + (size_t) s * PAGE, PAGE, s, e)) { fail(e); return; }
+            if (!r.submit(b.off[j], s, e)) { fail(e); return; }
             ++r.reads;
             ++live;
         };
-        for (uint32_t s = 0; s < batch_depth; ++s) go(s);
+        const uint32_t slots = (uint32_t) r.slot_job.size();
+        for (uint32_t s = 0; s < slots; ++s) go(s);
         std::vector<uint32_t> finished;
         Completion got[64];
         while (live > 0) {
-            const int n = r.file.wait(got, 64, -1);
+            std::string err;
+            const int n = r.wait(got, 64, err);
+            if (n < 0) { fail(err); break; }
             finished.clear();
             for (int i = 0; i < n; ++i) {
-                if (got[i].tag == DirectFile::WAKE_TAG || got[i].tag >= batch_depth) continue;
+                if (got[i].tag == DirectFile::WAKE_TAG || got[i].tag >= slots) continue;
                 const uint32_t s = (uint32_t) got[i].tag, j = r.slot_job[s];
                 --live;
                 r.lat.push_back((float) (now_us() - r.issued[s]));
                 r.bytes += got[i].bytes;
                 bool ok = got[i].ok;
                 if (!ok) fail("PleReader: a table read failed");
-                const uint8_t* buf = r.slab + (size_t) s * PAGE;
+                const uint8_t* buf = r.pages() + (size_t) s * PAGE;
                 const uint64_t lo = b.off[j];
                 for (uint32_t u = b.begin[j]; ok && u < b.begin[j + 1]; ++u) {
                     // the part of the row this page holds (all of it, or one side of a page boundary)
@@ -245,6 +390,7 @@ struct PleReader::Impl {
                 bcv_done.notify_all();
             }
         }
+        if (batch_trace) r.last_us = now_us();
     }
 
     void stop_readers() {
@@ -468,14 +614,19 @@ PleReader::~PleReader() {
 }
 
 bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-                     uint64_t cache_rows, std::string& err, bool io_thread, uint32_t row_bytes) {
+                     uint64_t cache_rows, std::string& err, bool io_thread, uint32_t row_bytes, bool defer_resident_rows) {
     close();
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
+    if (cache_rows / WAYS * WAYS > SIZE_MAX / std::max<size_t>(row_bytes, sizeof(RowCache::Entry))) {
+        err = "PleReader: row cache size overflow"; return false;
+    }
     if (!impl_->file.open(path, err)) return false;
     impl_->path = path;
     impl_->row_bytes = row_bytes;
-    if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file.size()) {
+    const char* trace = std::getenv("STRATA_PLE_BATCH_TRACE");
+    impl_->batch_trace = trace && std::atoi(trace) != 0;
+    if (table_offset > impl_->file.size() || n_rows > (impl_->file.size() - table_offset) / row_bytes) {
         err = "PleReader: the table extends past the end of " + path;
         close();
         return false;
@@ -488,7 +639,15 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->inflight.assign(max_inflight, Job{});
     impl_->free_slots.clear();
     for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
-    impl_->cache.init(cache_rows, row_bytes);
+    const char* pack = std::getenv("STRATA_PLE_COMPACT_CACHE");
+    if (!defer_resident_rows && !load_resident_rows(err)) { close(); return false; }
+    try {
+        impl_->cache.init(cache_rows, row_bytes, pack ? std::atoi(pack) : 0);
+    } catch (const std::exception& e) {
+        err = std::string("PleReader: cannot allocate row cache: ") + e.what();
+        close();
+        return false;
+    }
     impl_->error.clear();
     impl_->keep_us = 0;
     impl_->last_issue_us = impl_->last_read_us = 0;
@@ -549,6 +708,7 @@ void PleReader::close() {
     m.inflight.clear();
     m.free_slots.clear();
     m.cache.init(0);
+    m.resident.reset();
     m.threaded = false;
     m.stop = false;
     m.keep_us = 0;
@@ -557,6 +717,17 @@ void PleReader::close() {
 
 bool PleReader::is_open() const { return impl_->file.is_open(); }
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
+
+bool PleReader::load_resident_rows(std::string& err) {
+    if (!is_open()) { err = "PleReader: cannot warm a closed reader"; return false; }
+    try {
+        impl_->resident = PleResidentRows::open(impl_->path, impl_->table_offset, impl_->n_rows, impl_->row_bytes);
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("PleReader: cannot load resident rows: ") + e.what();
+        return false;
+    }
+}
 
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
     Impl& m = *impl_;
@@ -568,6 +739,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     const bool rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
     m.last_issue_us = now;
     TicketState& ts = m.tickets[id];
+    if (!m.error.empty()) return Ticket{id};  // the worker has stopped issuing reads; collect reports the failure
     std::unordered_map<uint64_t, size_t> by_page;     // aligned offset -> index in `jobs`
     std::vector<Job> jobs;
     for (size_t i = 0; i < n; ++i) {
@@ -576,6 +748,12 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         ++m.stats.requests;
         if (rows[i] >= m.n_rows) {
             std::memset(dst, 0, rb);
+            continue;
+        }
+        if (const uint8_t* stable = m.resident ? m.resident->find(rows[i]) : nullptr) {
+            std::memcpy(dst, stable, rb);
+            ++m.stats.cache_hits;
+            ++m.stats.resident_hits;
             continue;
         }
         if (const uint8_t* hit = m.cache.find(rows[i])) {
@@ -634,7 +812,7 @@ bool PleReader::collect(Ticket t, std::string& err) {
         });
         it = m.tickets.find(t.id);
         if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
-        if (!m.error.empty()) { err = m.error; return false; }
+        if (!m.error.empty()) { err = m.error; m.tickets.erase(it); return false; }
         m.stats.wait_us += now_us() - start;
         m.tickets.erase(it);
         return true;
@@ -647,7 +825,7 @@ bool PleReader::collect(Ticket t, std::string& err) {
         it = m.tickets.find(t.id);
         if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
     }
-    if (!m.error.empty()) { err = m.error; return false; }
+    if (!m.error.empty()) { err = m.error; m.tickets.erase(it); return false; }
     m.stats.wait_us += now_us() - start;
     m.tickets.erase(it);
     return true;
@@ -660,16 +838,43 @@ bool PleReader::set_batch_readers(unsigned k, std::string& err) {
     if (k == 0) return true;
     if (!m.file.is_open()) { err = "PleReader: not open"; return false; }
     m.batch_depth = std::max<uint32_t>(8, m.max_inflight / k);
+    const char* depth_env = std::getenv("STRATA_PLE_URING_DEPTH");
+    const int ring_depth = depth_env ? std::clamp(std::atoi(depth_env), 0, 128) : 0;
+    unsigned rings = 0;
+    std::string unavailable;
     for (unsigned i = 0; i < k; ++i) {
         auto r = std::make_unique<BatchReader>();
         if (!r->file.open(m.path, err, true)) { m.readers.push_back(std::move(r)); m.stop_readers(); return false; }
-        r->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) m.batch_depth * PAGE);
-        r->slot_job.assign(m.batch_depth, 0);
-        r->issued.assign(m.batch_depth, 0.0);
+        uint32_t slots = m.batch_depth;
+        if (ring_depth && unavailable.empty()) {
+#if defined(STRATA_PLE_LINUX_RING)
+            auto ring = std::make_unique<LinuxPageRing>();
+            if (ring->open(m.path, (uint32_t) ring_depth, unavailable)) {
+                r->ring = std::move(ring);
+                slots = (uint32_t) ring_depth;
+                ++rings;
+            }
+#else
+            unavailable = "Linux io_uring UAPI unavailable";
+#endif
+#if defined(__linux__)
+            if (!unavailable.empty() && k < 16) {
+                k = 16;  // Each pread fallback reader can keep only one I/O outstanding.
+                m.batch_depth = std::max<uint32_t>(8, m.max_inflight / k);
+                slots = m.batch_depth;
+            }
+#endif
+        }
+        r->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) slots * PAGE);
+        r->slot_job.assign(slots, 0);
+        r->issued.assign(slots, 0.0);
         const bool have = r->slab != nullptr;
         m.readers.push_back(std::move(r));
         if (!have) { err = "PleReader: cannot allocate batch read buffers"; m.stop_readers(); return false; }
     }
+    if (ring_depth || m.batch_trace) std::fprintf(stderr,
+        "PLE batch readers=%u io_uring_rings=%u depth_per_ring=%d direct_readers=%u fallback=%s\n",
+        k, rings, rings ? ring_depth : 0, k - rings, unavailable.empty() ? "none" : unavailable.c_str());
     uint64_t g0;
     {
         std::lock_guard<std::mutex> lk(m.bmu);
@@ -692,8 +897,15 @@ unsigned PleReader::batch_readers() const { return (unsigned) impl_->readers.siz
 
 bool PleReader::read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std::string& err,
                            const std::function<void(size_t)>& ready) {
+    return read_batch(rows, n, out_raw, err, ready, nullptr);
+}
+
+bool PleReader::read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std::string& err,
+                           const std::function<void(size_t)>& ready, const PleReader* donor) {
     Impl& m = *impl_;
+    const double entered = m.batch_trace ? now_us() : 0;
     std::unique_lock<std::mutex> call(m.bcall);
+    const double acquired = m.batch_trace ? now_us() : 0;
     // (pages and rows are 32-bit in the request's tables)
     if (m.readers.empty() || 2 * (uint64_t) n >= 0xFFFFFFFFull ||
         (m.table_offset + m.n_rows * (uint64_t) m.row_bytes) / PAGE >= 0xFFFFFFFFull) {
@@ -707,17 +919,36 @@ bool PleReader::read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std
     // the rows the cache holds (and out-of-range rows: zeros), as `issue` serves them
     m.b_missed.clear();
     bool rearm = false;
+    size_t zeros = 0;
+    size_t resident_hits = 0;
+    uint64_t cache_before = 0;
+    double scan_lock_us = 0, insert_lock_us = 0;
+    ThreadFaults scan_start, scanned_faults;
+    long insert_minor = 0, insert_major = 0;
     {
+        if (m.batch_trace) scan_start = ThreadFaults::sample();
         std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
         if (m.threaded) lk.lock();
         const double now = now_us();
+        if (m.batch_trace) scan_lock_us = now - acquired;
         rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
         m.last_issue_us = now;
         m.stats.requests += n;
+        cache_before = m.cache.used;
+        // No cache entries can appear while this snapshot is locked. Invalid IDs still produce zero bytes.
+        const bool probe = !m.cache.compact || cache_before > 0;
+        if (m.cache.compact) m.b_missed.reserve(n);
         for (size_t i = 0; i < n; ++i) {
             uint8_t* dst = out_raw + i * rb;
-            if (rows[i] >= m.n_rows) { std::memset(dst, 0, rb); continue; }
-            if (const uint8_t* hit = m.cache.find(rows[i])) {
+            if (rows[i] >= m.n_rows) { std::memset(dst, 0, rb); ++zeros; continue; }
+            if (const uint8_t* stable = m.resident ? m.resident->find(rows[i]) : nullptr) {
+                std::memcpy(dst, stable, rb);
+                ++m.stats.cache_hits;
+                ++m.stats.resident_hits;
+                ++resident_hits;
+                continue;
+            }
+            if (const uint8_t* hit = probe ? m.cache.find(rows[i]) : nullptr) {
                 std::memcpy(dst, hit, rb);
                 ++m.stats.cache_hits;
                 continue;
@@ -725,6 +956,39 @@ bool PleReader::read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std
             m.b_missed.push_back((uint32_t) i);
         }
     }
+    size_t borrowed_hits = 0, donor_busy = 0;
+    if (donor && donor != this && !m.b_missed.empty()) {
+        Impl& src = *donor->impl_;
+        // Non-threaded ticket readers do not use their queue mutex for cache access.
+        if (src.threaded && src.row_bytes == rb && src.table_offset == m.table_offset &&
+            src.n_rows == m.n_rows && m.file.same_file(src.file)) {
+            constexpr size_t slice = 128;
+            size_t keep = 0;
+            for (size_t first = 0; first < m.b_missed.size(); first += slice) {
+                const size_t end = std::min(first + slice, m.b_missed.size());
+                std::unique_lock<std::mutex> lock(src.mu, std::try_to_lock);
+                if (!lock.owns_lock()) donor_busy += end - first;
+                const bool probe = lock.owns_lock() && src.cache.used > 0;
+                for (size_t i = first; i < end; ++i) {
+                    const uint32_t pos = m.b_missed[i];
+                    if (const uint8_t* hit = probe ? src.cache.find(rows[pos]) : nullptr) {
+                        std::memcpy(out_raw + size_t(pos) * rb, hit, rb);
+                        ++borrowed_hits;
+                    } else {
+                        m.b_missed[keep++] = pos;
+                    }
+                }
+            }
+            m.b_missed.resize(keep);
+            if (borrowed_hits) {
+                std::unique_lock<std::mutex> lock(m.mu, std::defer_lock);
+                if (m.threaded) lock.lock();
+                m.stats.cache_hits += borrowed_hits;
+            }
+        }
+    }
+    if (m.batch_trace) scanned_faults = ThreadFaults::sample();
+    const double scanned = m.batch_trace ? now_us() : 0;
     if (rearm) m.cv_work.notify_one();
     // one 4 KiB read per page, numbered in the order of the first row that needs it. A row across a page boundary
     // is a use of both pages, each copying its part: 8 KiB reads cost this drive far more than two pages (3% of
@@ -762,6 +1026,33 @@ bool PleReader::read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std
         }
     }
     const size_t nj = m.b_off.size();
+    double cache_insert_us = 0;
+    size_t prepared_bytes = 0;
+    double prepare_us = 0;
+    auto trace = [&](double prepared, uint64_t reads, uint64_t bytes, double reader_us, bool ok) {
+        unsigned rings = 0;
+        for (const auto& r : m.readers) rings += r->ring_active();
+        std::fprintf(stderr, "STRATA_PLE_BATCH {\"start_us\":%.0f,\"done_us\":%.0f,\"rows\":%zu,\"cache_hits\":%zu,\"zero_rows\":%zu,"
+            "\"missed_occurrences\":%zu,\"straddles\":%zu,\"unique_pages\":%zu,\"reads\":%llu,\"bytes\":%llu,"
+            "\"batch_readers\":%zu,\"active_rings\":%u,\"prefix_callback\":%d,\"queue_ms\":%.3f,"
+            "\"cache_scan_ms\":%.3f,\"plan_ms\":%.3f,\"reader_ms\":%.3f,\"cache_insert_ms\":%.3f,"
+            "\"compact_cache\":%d,\"cache_prepare_ms\":%.3f,\"cache_prepared_bytes\":%zu,"
+            "\"cache_rows_before\":%llu,\"cache_rows_after\":%llu,\"resident_hits\":%zu,\"resident_bytes\":%zu,"
+            "\"cache_scan_lock_ms\":%.3f,\"cache_insert_lock_ms\":%.3f,"
+            "\"scan_minflt\":%ld,\"scan_majflt\":%ld,\"insert_minflt\":%ld,\"insert_majflt\":%ld,"
+            "\"borrowed_hits\":%zu,\"donor_busy_rows\":%zu,\"wall_ms\":%.3f,\"ok\":%d}\n",
+            entered, now_us(), n, n - nm - zeros, zeros, nm, ne - nm, nj, (unsigned long long) reads, (unsigned long long) bytes,
+            m.readers.size(), rings, ready ? 1 : 0, (acquired - entered)/1000, (scanned - acquired)/1000,
+            (prepared - scanned)/1000, reader_us/1000, cache_insert_us/1000,
+            m.cache.prepare_pages ? 2 : (m.cache.compact ? 1 : 0), prepare_us/1000, prepared_bytes,
+            (unsigned long long) cache_before, (unsigned long long) (nj ? m.cache.used : cache_before),
+            resident_hits, m.resident ? m.resident->bytes() : size_t(0),
+            scan_lock_us/1000, insert_lock_us/1000,
+            scan_start.minor < 0 ? -1L : scanned_faults.minor - scan_start.minor,
+            scan_start.major < 0 ? -1L : scanned_faults.major - scan_start.major,
+            scan_start.minor < 0 ? -1L : insert_minor, scan_start.major < 0 ? -1L : insert_major,
+            borrowed_hits, donor_busy, (now_us() - entered)/1000, ok ? 1 : 0);
+    };
     m.b_begin.push_back(0);
     m.b_cur.resize(nj);
     for (size_t j = 0, sum = 0; j <= nj; ++j) {   // counts -> starts, and each job's cursor
@@ -774,6 +1065,7 @@ bool PleReader::read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std
     for (size_t e = 0; e < ne; ++e) m.b_uses[m.b_cur[m.b_job_of[e]]++] = m.b_ent[e];
     if (nj == 0) {
         if (ready) ready(n);
+        if (m.batch_trace) trace(now_us(), 0, 0, 0, true);
         return true;
     }
     BatchJobs b;
@@ -782,6 +1074,12 @@ bool PleReader::read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std
     b.rb = rb;
     b.table_offset = m.table_offset;
     b.off = m.b_off.data();
+    if (!ready) {
+        m.b_order.resize(nj);
+        std::iota(m.b_order.begin(), m.b_order.end(), 0u);
+        std::sort(m.b_order.begin(), m.b_order.end(), [&](uint32_t a, uint32_t c) { return b.off[a] < b.off[c]; });
+        b.order = m.b_order.data();
+    }
     b.begin = m.b_begin.data();
     b.uses = m.b_uses.data();
     b.n_jobs = nj;
@@ -802,6 +1100,12 @@ bool PleReader::read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std
         ++m.bgen;
     }
     m.bcv_work.notify_all();
+    // With a ready callback the caller must stay available to release the first completed prefix.
+    if (m.cache.prepare_pages && !ready) {
+        const double prepare_start = m.batch_trace ? now_us() : 0;
+        prepared_bytes = m.cache.prepare(size_t(cache_before), std::min(nj, nm));
+        if (m.batch_trace) prepare_us = now_us() - prepare_start;
+    }
     size_t cached = 0;   // b_missed[0, cached) are in the row cache
     for (size_t g = 0; g < ng; ++g) {
         {
@@ -812,10 +1116,20 @@ bool PleReader::read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std
         const size_t jn = (g + 1) * b.per_group;
         const size_t rows_in = jn < nj ? m.b_uses[m.b_begin[jn]] : n;   // every row before job jn's first is in
         if (m.cache.sets > 0) {   // the rows read so far go to the row cache too, as `finish` puts them
+            const double cache_start = m.batch_trace ? now_us() : 0;
+            ThreadFaults start_faults;
+            if (m.batch_trace) start_faults = ThreadFaults::sample();
             std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
             if (m.threaded) lk.lock();
+            if (m.batch_trace) insert_lock_us += now_us() - cache_start;
             for (; cached < nm && m.b_missed[cached] < rows_in; ++cached)
                 m.cache.insert(rows[m.b_missed[cached]], out_raw + (size_t) m.b_missed[cached] * rb);
+            if (m.batch_trace) {
+                const auto end_faults = ThreadFaults::sample();
+                insert_minor += end_faults.minor - start_faults.minor;
+                insert_major += end_faults.major - start_faults.major;
+                cache_insert_us += now_us() - cache_start;
+            }
         }
         if (ready) ready(rows_in);
     }
@@ -826,12 +1140,21 @@ bool PleReader::read_batch(const uint32_t* rows, size_t n, uint8_t* out_raw, std
     }
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
     if (m.threaded) lk.lock();
+    uint64_t batch_reads = 0, batch_bytes = 0;
+    double first = m.batch_trace ? now_us() : 0, last = 0;
     for (auto& r : m.readers) {
         for (float us : r->lat) m.record_latency(us);
-        m.stats.bytes += r->bytes;
-        m.stats.reads += r->reads;
+        batch_bytes += r->bytes;
+        batch_reads += r->reads;
+        if (m.batch_trace && r->reads) {
+            first = std::min(first, r->first_us);
+            last = std::max(last, r->last_us);
+        }
         if (err.empty() && !r->error.empty()) err = r->error;
     }
+    m.stats.bytes += batch_bytes;
+    m.stats.reads += batch_reads;
+    if (m.batch_trace) trace(start, batch_reads, batch_bytes, std::max(0.0, last - first), !b.failed.load());
     m.stats.dedup_rows += dedup;
     m.stats.wait_us += now_us() - start;
     m.last_read_us = now_us();
@@ -871,6 +1194,11 @@ void PleReader::reset_stats() {
     m.ring_pos = 0;
 }
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
-uint64_t PleReader::cache_size() const { return impl_->cache.used; }
+uint64_t PleReader::cache_size() const {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lock(m.mu, std::defer_lock);
+    if (m.threaded) lock.lock();
+    return m.cache.used;
+}
 
 }  // namespace strata::ngram

@@ -1,6 +1,8 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
 #include "strata/core/weights.hpp"
 
+#include "strata/artifact/raw_dense.hpp"
+#include "strata/artifact/direct_dense.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/platform/memory.hpp"
 
@@ -11,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -207,6 +210,15 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         err = "arena is " + std::to_string(arena_bytes) + " B but the index needs " + std::to_string(pool);
         return false;
     }
+    std::unique_ptr<DirectDense> direct;
+    try {
+        const auto index_path = std::filesystem::path(pack_dir) / kDirectDenseIndex;
+        if (std::filesystem::exists(index_path)) {
+            direct = std::make_unique<DirectDense>(index_path);
+            std::fprintf(stderr, "strata raw dense: reading %zu tensors from original safetensors; logical bytes=%llu\n",
+                         direct->count(), (unsigned long long)direct->extent());
+        }
+    } catch (const std::exception& ex) { err = ex.what(); return false; }
 
     // Two pinned staging buffers, both reused.  Pinned because a 5 GB pageable upload spends its time in the
     // driver copying through a bounce buffer, and bounded by CHUNK rather than by the largest tensor.
@@ -273,10 +285,19 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             cudaFreeHost(stage_in); cudaFreeHost(stage_out);
             return false;
         }
-        if (r.file != cur_file) {
+        const bool source_dense = direct && r.file == 0;
+        if (source_dense) {
+            const uint32_t type = !r.raw16 ? 0 : r.kind == WeightKind::Bf16InF32 ? 30 : 1;
+            if (!direct->matches(r.name, type, r.src_off, r.src_bytes)) {
+                err = "direct dense arena metadata mismatch: " + r.name;
+                if (cur) std::fclose(cur);
+                cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false;
+            }
+        } else if (r.file != cur_file) {
             if (cur) std::fclose(cur);
             const char* fn = file_name(r.file);
-            const std::string p = pack_dir + "/" + (fn ? fn : "?");
+            const std::string p = r.file == 0 ? strata::raw_dense_file(pack_dir)
+                                              : pack_dir + "/" + (fn ? fn : "?");
             cur = std::fopen(p.c_str(), "rb");
             if (!cur) { err = "cannot open " + p; cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
             cur_file = r.file;
@@ -366,7 +387,13 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     if (n == 1) { err = r.name + ": an fp16 plane ending on a half element"; cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
                     n -= 1;
                 }
-                if (!read_at(cur, r.src_off + s.src_off + done, stage_in, (size_t) n, err, r.name.c_str())) {
+                bool ok = true;
+                if (source_dense) {
+                    try { direct->read(r.name, s.src_off + done, (size_t)n, stage_in); }
+                    catch (const std::exception& ex) { err = ex.what(); ok = false; }
+                } else ok = read_at(cur, r.src_off + s.src_off + done, stage_in, (size_t)n, err, r.name.c_str());
+                if (!ok) {
+                    if (cur) std::fclose(cur);
                     cudaFreeHost(stage_in); cudaFreeHost(stage_out);
                     return false;
                 }

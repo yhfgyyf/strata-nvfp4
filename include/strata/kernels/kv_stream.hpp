@@ -76,11 +76,54 @@ struct KvStreamMap {
 };
 
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
+inline constexpr int kKvIdentityPrefix = 10;  ///< All blocks [0,n_slots) occupy the matching physical slot.
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRATA_KV_HD __host__ __device__
+#else
+#define STRATA_KV_HD
+#endif
+/// Causal cells [0,pos+count) fit in the physical prefix. Keep the subtraction safe for all inputs.
+STRATA_KV_HD inline constexpr bool kv_prefix_fits(int64_t pos, int64_t count, int64_t capacity) {
+    return pos >= 0 && count >= 0 && pos <= capacity && count <= capacity - pos;
+}
+
+STRATA_KV_HD inline bool kv_queries_fit_prefix(const int32_t* steps, int n_q, int64_t capacity) {
+    for (int q = 0; q < n_q; ++q)
+        if (!kv_prefix_fits(0, steps[q * kStepCount + kStepNKv], capacity)) return false;
+    return true;
+}
+
+/// Initialize both directions of the map. The caller has restored valid K/V rows before installing identity.
+STRATA_KV_HD inline void kv_reset_block(const KvStreamMap& m, int64_t b, bool identity_prefix) {
+    const int32_t slot = identity_prefix && b < m.n_slots ? (int32_t) b : -1;
+    m.page_table[b] = slot;
+    if (b < m.n_slots) {
+        m.slot_block[b] = slot;
+        m.slot_stamp[b] = -1;
+        m.slot_ref[b] = 0;
+    }
+}
+#undef STRATA_KV_HD
+/// Maximum verify rows combined by the batched streamed path. Charge a separate page for *each cell* in
+/// a selection, even when all actual indexer selections contain contiguous groups. One CLOCK sweep must
+/// be able to hold the union of the rows before any of their attention kernels read it.
+inline constexpr int kv_stream_max_group(int64_t n_slots, int64_t width) {
+    if (width <= 0 || n_slots < width) return 1;
+    const int64_t rows = n_slots / width;
+    return rows < 8 ? (int)rows : 8;
+}
 /// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
 
-/// Every block evicted: page table all -1, slots free, counters zero.
+/// Clear counters and start empty, or install the identity map after restoring its prefix (also valid at pos 0).
 void kv_stream_reset(const KvStreamMap& m, void* stream);
+void kv_stream_reset(const KvStreamMap& m, void* stream, bool identity_prefix);
+
+/// Ensure blocks [0,n_slots) use identity slots. Restore any evicted/misplaced valid prefix blocks from the
+/// authoritative host copy. The device flag elides those copies for subsequent chunks of the same sequence.
+void kv_stream_ensure_prefix(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                             int64_t valid_blocks, const QsaShapes& s, void* stream);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
@@ -101,12 +144,16 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 /// path's staging of one layer. Not capturable (DMA).
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
                         const QsaShapes& s, void* stream);
+void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
+                        const QsaShapes& s, void* stream, int64_t registration_cells);
 
 /// #579 #613 (HIP A/B, STRATA_KV_HOST_DMA=1): the reverse of kv_stage_from_host for blocks [b0, b1) - the staging
 /// pool's blocks into the host copy, by DMA, so the prompt path's append need not write host memory from a kernel.
 /// Not capturable.
 void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
                         const QsaShapes& s, void* stream);
+void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
+                        const QsaShapes& s, void* stream, int64_t registration_cells);
 
 struct KvStreamCounters {
     uint64_t misses = 0, lookups = 0, calls = 0;

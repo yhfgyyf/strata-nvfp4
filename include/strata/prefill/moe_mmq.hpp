@@ -27,6 +27,8 @@ bool fits(int ggml_type, int64_t w_rows);
 /// the others (down, K 640) as w4a8 (mmq_nvfp4_a44.cu).
 enum class Nvfp4Mode { W4A8, W4A4, FP16, W4A4X2 };
 Nvfp4Mode nvfp4_mode();
+/// Opt-in SM89 W4A8 gate/up with one Q8_1 input row per prompt token.
+bool w4a8_token_input();
 /// Bytes of one expert's gate+up ([2*n_ff, n_embd]) or down ([n_embd, n_ff]) weights in `ggml_type`.
 size_t matrix_bytes(int ggml_type, int64_t rows, int64_t cols);
 /// Bytes of `rows` activation rows of `cols` values quantized for MMQ (the row padded to 512 values).
@@ -73,7 +75,7 @@ struct Product {
     /// n device pointers (host array, n <= kGatherGroupMax): expert e's [w_rows, w_cols] matrix where it lies, instead of
     /// w + e * expert_bytes.  Only where direct_ok.  The K blocks past a row's end are not read (the same sums).
     const void* const* w_ptrs = nullptr;
-    /// With w_ptrs, a w4a4x2 product (gate/up) only: xq holds y_count activation rows (each token once, quantize
+    /// W4A4x2 in place or SM89 W4A8 gate/up: xq holds y_count activation rows (each token once, quantize
     /// without ids) and MMQ row r reads row y_rows[r] (device; the prompt path's row -> token table) - the same bytes
     /// as the rows a scattering quantize writes, without writing each token k_used times.
     const int32_t* y_rows = nullptr;
@@ -135,6 +137,11 @@ void down_row_scales(float* sd, const int32_t* bounds, int n, const float* tails
 bool swiglu_quant_ok(int ggml_type);
 void swiglu_quant(const float* gu, void* hq, int64_t rows, const int32_t* bounds, int n, const float* const* tails,
                   int64_t row0, float* sd, void* stream);
+/// A W4A8 group's quantized hidden rows can exceed the shared Hq workspace.
+/// Keep the original DOWN grid and write successively lower ranges of experts.
+bool swiglu_down_bounded(Context& ctx, const Product& down, const float* gu, void* hq, int64_t capacity,
+                         const int32_t* host_relative, const int32_t* device_absolute, const float* const* tails,
+                         int64_t row0, float* sd, int32_t* subset_bounds, void* stream);
 
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);

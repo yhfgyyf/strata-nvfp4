@@ -34,6 +34,8 @@
 #include <filesystem>
 
 #include "strata/artifact/gguf_split.hpp"
+#include "strata/artifact/raw_dense.hpp"
+#include "strata/artifact/direct_dense.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -346,6 +348,16 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
 
 class GgufFile {
 public:
+    // A native tensor directory may describe a range within an ordinary mapped
+    // file. Its reader only inspects the header and scalar metadata.
+    using DirectoryReader = void (*)(const uint8_t*, uint64_t, uint64_t&, std::vector<TensorInfo>&,
+                                     std::map<std::string, MetaValue>&);
+    GgufFile(const std::string& path, DirectoryReader directory) : path_(path) {
+        try {
+            map_file(path_);
+            directory(base_, size_, data_start_, tensors_, meta_);
+        } catch (...) { close(); throw; }
+    }
     explicit GgufFile(const std::string& path) : path_(path) {
         try { open(); }
         catch (...) { close(); throw; }
@@ -380,7 +392,33 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    bool direct_dense() const { return bool(direct_); }
+    const uint8_t* tensor_data(const TensorInfo& t) const {
+        if (direct_) throw std::runtime_error("direct dense tensor requires a bounded read: " + t.name);
+        return base_ + data_start_ + t.offset;
+    }
+    // For the ordinary mapped format this is exactly one contiguous copy. A direct source produces
+    // the same logical bytes a few MiB at a time, and can stop immediately on a failed upload.
+    template<class Copy> bool visit_tensor(const TensorInfo& t, uint64_t bytes, Copy&& copy) const {
+        if (!direct_) return copy(tensor_data(t), uint64_t(0), size_t(bytes));
+        int elems, block_bytes;
+        if (!block_geometry(t.type, elems, block_bytes) || !direct_->matches(t.name, t.type, t.offset, bytes))
+            throw std::runtime_error("invalid direct dense upload: " + t.name);
+        const size_t chunk = ((4u << 20) / block_bytes) * block_bytes;
+        std::vector<uint8_t> staging(std::min<uint64_t>(bytes, chunk));
+        for (uint64_t off = 0; off < bytes;) {
+            const size_t n = size_t(std::min<uint64_t>(bytes - off, chunk));
+            direct_->read(t.name, off, n, staging.data());
+            if (!copy(staging.data(), off, n)) return false;
+            off += n;
+        }
+        return true;
+    }
+    void copy_tensor(const TensorInfo& t, uint64_t bytes, void* out) const {
+        visit_tensor(t, bytes, [&](const uint8_t* src, uint64_t at, size_t n) {
+            std::memcpy(static_cast<uint8_t*>(out) + at, src, n); return true;
+        });
+    }
 
 private:
     void open() {
@@ -392,10 +430,21 @@ private:
             if (!file || file->type != MetaType::STRING || file->s.empty() ||
                 !offset || offset->type != MetaType::U64)
                 throw std::runtime_error("Strata raw index: missing data file or offset");
+            const auto pack = std::filesystem::path(path_).parent_path();
             const auto p = std::filesystem::path(file->s);
-            payload_path_ = (p.is_absolute() ? p : std::filesystem::path(path_).parent_path() / p).string();
+            if (file->s == kDirectDenseMarker) {
+                direct_ = std::make_unique<DirectDense>(pack / kDirectDenseIndex);
+                if (offset->u || direct_->count() != tensors_.size()) throw std::runtime_error("invalid direct dense directory");
+            } else if (file->s == kRawDenseMemfd) {
+                if (!raw_dense_runtime_pack(pack) || raw_dense_fd() < 0)
+                    throw std::runtime_error("raw dense index requires the pack_modelopt_dense.py --exec-dense launcher");
+                payload_path_ = raw_dense_file(pack);
+            } else {
+                payload_path_ = (p.is_absolute() ? p : pack / p).string();
+            }
             close();
-            map_file(payload_path_);
+            if (direct_) size_ = direct_->extent();
+            else map_file(payload_path_);
             data_start_ = offset->u;
             if (data_start_ > size_) throw std::runtime_error("Strata raw index: data offset past EOF");
             for (const auto& t : tensors_) {
@@ -411,6 +460,8 @@ private:
                 if (elements / be > std::numeric_limits<uint64_t>::max() / bb)
                     throw std::runtime_error("Strata raw index: tensor byte count overflow: " + t.name);
                 const uint64_t bytes = elements / be * bb;
+                if (direct_ && !direct_->matches(t.name, t.type, t.offset, bytes))
+                    throw std::runtime_error("direct dense metadata mismatch: " + t.name);
                 const uint64_t available = size_ - data_start_;
                 if (t.offset > available || bytes > available - t.offset)
                     throw std::runtime_error("Strata raw index: truncated tensor: " + t.name);
@@ -508,6 +559,7 @@ private:
 
     std::string path_;
     std::string payload_path_;
+    std::unique_ptr<DirectDense> direct_;
     bool raw_index_ = false;
     const uint8_t* base_ = nullptr;
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;

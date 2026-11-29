@@ -91,6 +91,14 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
+    if (m.ctl[kKvIdentityPrefix] && kv_queries_fit_prefix(steps, n_q, m.n_slots * page_size)) {
+        // The causal selection cannot name a block outside the identity prefix. All writers use this same map.
+        if (threadIdx.x == 0) {
+            m.ctl[2] = 0;
+            ++reinterpret_cast<unsigned long long*>(m.ctl + 8)[0];
+        }
+        return;
+    }
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
@@ -153,6 +161,7 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
         m.page_table[b] = sl;
     }
     if (threadIdx.x == 0) {
+        m.ctl[kKvIdentityPrefix] = 0;   // CLOCK can now move any block, including one inside the original prefix
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
@@ -164,28 +173,45 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
     }
 }
 
-// One block per missed block (grid-stride): copy its runs from the host copy into its slot, 16 B per thread.
-__global__ void copy_kernel(KvStreamMap m, Runs r) {
-    const int need = m.ctl[2];
-    for (int k = blockIdx.x; k < need; k += gridDim.x) {
-        const long long b = m.miss_block[k], sl = m.miss_slot[k];
-        for (int a = 0; a < r.n; ++a) {
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
-        }
+__device__ void copy_block_runs(Runs r, long long b, long long sl) {
+    for (int a = 0; a < r.n; ++a) {
+        const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+        uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+        for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
     }
 }
 
-__global__ void reset_kernel(KvStreamMap m) {
+// One block per missed block (grid-stride): copy its runs from the host copy into its slot, 16 B per thread.
+__global__ void copy_kernel(KvStreamMap m, Runs r) {
+    const int need = m.ctl[2];
+    for (int k = blockIdx.x; k < need; k += gridDim.x) copy_block_runs(r, m.miss_block[k], m.miss_slot[k]);
+}
+
+__global__ void reset_kernel(KvStreamMap m, bool identity_prefix) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
-    for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
-    for (long long i = i0; i < m.n_slots; i += st) {
-        m.slot_block[i] = -1;
-        m.slot_stamp[i] = -1;
-        m.slot_ref[i] = 0;
+    for (long long b = i0; b < m.n_blocks; b += st) kv_reset_block(m, b, identity_prefix);
+    if (i0 < kKvCtlInts) m.ctl[i0] = i0 == kKvIdentityPrefix && identity_prefix;
+}
+
+// A rollback can bring CLOCK-managed pages back under the physical limit. Each CTA owns a distinct valid
+// prefix block. Restore its bytes from the authoritative copy even if another CTA currently owns its old slot.
+__global__ void ensure_prefix_kernel(KvStreamMap m, Runs r, long long valid_blocks) {
+    if (m.ctl[kKvIdentityPrefix]) return;
+    for (long long b = blockIdx.x; b < valid_blocks; b += gridDim.x) {
+        if (m.page_table[b] != b) copy_block_runs(r, b, b);
+        __syncthreads();   // every warp must finish checking the old mapping before thread 0 changes it
+        if (threadIdx.x == 0) kv_reset_block(m, b, true);
     }
-    if (i0 < kKvCtlInts) m.ctl[i0] = 0;
+    for (long long b = valid_blocks + (long long) blockIdx.x * blockDim.x + threadIdx.x; b < m.n_blocks;
+         b += (long long) gridDim.x * blockDim.x) kv_reset_block(m, b, true);
+}
+
+__global__ void publish_prefix_kernel(KvStreamMap m) {
+    if (m.ctl[kKvIdentityPrefix]) return;
+    m.ctl[0] = 0;
+    m.ctl[1] = 0;
+    m.ctl[2] = 0;
+    m.ctl[kKvIdentityPrefix] = 1;
 }
 
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
@@ -206,9 +232,22 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
                 : rows * (uint64_t) s.head_dim * 2 * 2;
 }
 
-void kv_stream_reset(const KvStreamMap& m, void* stream) {
-    reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
+void kv_stream_reset(const KvStreamMap& m, void* stream, bool identity_prefix) {
+    reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m, identity_prefix);
     check("reset");
+}
+void kv_stream_reset(const KvStreamMap& m, void* stream) { kv_stream_reset(m, stream, false); }
+
+void kv_stream_ensure_prefix(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                             int64_t valid_blocks, const QsaShapes& s, void* stream) {
+    if (valid_blocks < 0 || valid_blocks > m.n_slots) {
+        std::fprintf(stderr, "kv_stream: resident prefix exceeds physical slots\n");
+        std::exit(1);
+    }
+    ensure_prefix_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s), valid_blocks);
+    check("ensure prefix");
+    publish_prefix_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(m);
+    check("publish prefix");
 }
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
@@ -253,22 +292,37 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
                         const QsaShapes& s, void* stream) {
+    kv_stage_from_host(stage,host,fmt,n_blocks,s,stream,0);
+}
+void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
+                        const QsaShapes& s, void* stream, int64_t registration_cells) {
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
-    for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
-                            (cudaStream_t) stream) != cudaSuccess)
-            check("stage");
+    const int64_t band=registration_cells ? registration_cells/s.page_size : n_blocks;
+    for(int64_t b=0;b<n_blocks;b+=band) {
+        const int64_t count=std::min(band,n_blocks-b);
+        for (int a=0;a<r.n;++a)
+            if (cudaMemcpyAsync(r.dst[a]+b*r.len[a],r.src[a]+b*r.len[a],(size_t)(count*r.len[a]),
+                                cudaMemcpyDefault,(cudaStream_t)stream)!=cudaSuccess) check("stage");
+    }
 }
 
 void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
                         const QsaShapes& s, void* stream) {
+    kv_unstage_to_host(stage,host,fmt,b0,b1,s,stream,0);
+}
+void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
+                        const QsaShapes& s, void* stream, int64_t registration_cells) {
     if (b1 <= b0) return;
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
-    for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a], (size_t) ((b1 - b0) * r.len[a]),
-                            cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
-            check("unstage");
+    const int64_t band=registration_cells ? registration_cells/s.page_size : b1;
+    for(int64_t b=b0;b<b1;) {
+        const int64_t count=std::min(band-b%band,b1-b);
+        for (int a=0;a<r.n;++a)
+            if (cudaMemcpyAsync((void*)(r.src[a]+b*r.len[a]),r.dst[a]+b*r.len[a],(size_t)(count*r.len[a]),
+                                cudaMemcpyDefault,(cudaStream_t)stream)!=cudaSuccess) check("unstage");
+        b+=count;
+    }
 }
 
 KvStreamCounters kv_stream_counters(const KvStreamMap& m) {

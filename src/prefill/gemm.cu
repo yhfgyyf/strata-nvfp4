@@ -1,6 +1,7 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/prefill/mmq_ids_margin.hpp"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
@@ -12,6 +13,9 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if !defined(__HIPCC__) && CUDART_VERSION >= 12000
+#include "q8_fp8.cuh"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -460,6 +464,9 @@ void gemm_prewarm_wait() {
 }
 
 Gemm::~Gemm() {
+#if !defined(__HIPCC__) && CUDART_VERSION >= 12000
+    if (fp8_lt_) cublasLtDestroy(static_cast<cublasLtHandle_t>(fp8_lt_));
+#endif
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
     delete static_cast<strata::prefill::mmq::Context*>(mmq_ctx_);
     if (mmq_buf_) cudaFree(mmq_buf_);
@@ -488,6 +495,7 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     external_ = true;
     note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
     workspace_ = workspace;
+    workspace_bytes_ = ws_bytes;
     note(cublasSetWorkspace(h, workspace_, ws_bytes), "cublasSetWorkspace");
     note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
     scratch_ = scratch;
@@ -498,10 +506,24 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
+bool Gemm::set_stream_with_workspace(void* stream, std::string& err) {
+    auto handle = (cublasHandle_t) handle_;
+    auto status = cublasSetStream(handle, (cudaStream_t) stream);
+    // cublasSetStream resets a caller's workspace; restore it before any GEMM can be submitted.
+    if (status == CUBLAS_STATUS_SUCCESS) status = cublasSetWorkspace(handle, workspace_, workspace_bytes_);
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        err = "prefill GEMM stream/workspace binding failed, cuBLAS status " + std::to_string((int) status);
+        return false;
+    }
+    stream_ = stream;
+    return true;
+}
+
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes) {
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
+    workspace_bytes_ = ws_bytes;
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
@@ -524,6 +546,7 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
     // A fixed workspace so the handle never allocates on the way (and graphs could capture it later).
     const size_t ws = 32u << 20;
+    workspace_bytes_ = ws;
     if (const cudaError_t e = cudaMalloc(&workspace_, ws); e != cudaSuccess) {
         err = std::string("prefill gemm: workspace of 32 MiB: ") + cudaGetErrorString(e);
         return false;
@@ -791,7 +814,8 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
 
     const auto up = [](size_t v) { return (v + 255) & ~(size_t) 255; };
     const size_t ident_off = up(mmq::q8_bytes(kRows, kMaxK));
-    const size_t bounds_off = ident_off + up((size_t) kRows * 4);
+    const size_t ids_rows = (size_t) mmq::mmq_ids_table_rows(kRows, kRows);
+    const size_t bounds_off = ident_off + up(ids_rows * 4);
     if (!mmq_buf_) {
         if (cudaMalloc(&mmq_buf_, bounds_off + 256) != cudaSuccess) {
             cudaGetLastError();
@@ -799,7 +823,7 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
             return false;
         }
         mmq_ctx_ = new mmq::Context();
-        mmq::iota((int32_t*) ((uint8_t*) mmq_buf_ + ident_off), kRows, stream_);
+        mmq::iota((int32_t*) ((uint8_t*) mmq_buf_ + ident_off), (int64_t) ids_rows, stream_);
         std::fprintf(stderr, "prefill gemm: dense MMQ on (STRATA_DENSE_MMQ=1)\n");
     }
     void* xq = mmq_buf_;
@@ -857,6 +881,36 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx) {
+#if !defined(__HIPCC__) && CUDART_VERSION >= 12000
+    static const bool fp8 = [] {
+        const char* value = std::getenv("STRATA_PREFILL_Q8_FP8");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (fp8 && ggml_type == 8 && T >= 512 && beta == 0.0f && (!ldx || ldx == K) &&
+        q8_fp8::projection(N, K) && (ldy <= 0 || (ldy >= N && ldy % 4 == 0)) && current_cc() == 89) {
+        if (!fp8_lt_) {
+            cublasLtHandle_t lt = nullptr;
+            ck(cublasLtCreate(&lt), "cublasLtCreate Q8_0 FP8");
+            fp8_lt_ = lt;
+        }
+        const auto status = q8_fp8::run(static_cast<cublasLtHandle_t>(fp8_lt_), X, W_blocks, Y, T, N, K,
+                                        ldy > 0 ? ldy : N, scratch_, scratch_elems_ * 2,
+                                        workspace_, workspace_bytes_, static_cast<cudaStream_t>(stream_));
+        if (status == CUBLAS_STATUS_SUCCESS) {
+            static std::atomic<bool> reported{false};
+            if (!reported.exchange(true)) std::fprintf(stderr,
+                "prefill gemm: Q8_0 dense -> scaled E4M3 cuBLASLt, FP32 output (T=%lld N=%lld K=%lld)\n",
+                (long long) T, (long long) N, (long long) K);
+            return;
+        }
+        if (status != CUBLAS_STATUS_NOT_SUPPORTED && status != CUBLAS_STATUS_ARCH_MISMATCH)
+            ck(status, "cublasLtMatmul Q8_0 FP8");
+        static std::atomic<bool> fallback{false};
+        if (!fallback.exchange(true)) std::fprintf(stderr,
+            "prefill gemm: Q8_0 FP8 unavailable for T=%lld N=%lld K=%lld, using FP16\n",
+            (long long) T, (long long) N, (long long) K);
+    }
+#endif
 #ifdef STRATA_USE_HIP
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory

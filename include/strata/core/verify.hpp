@@ -54,6 +54,7 @@ struct VerifyHits {
     const uint64_t* slot_off = nullptr;   ///< E-6: host per-slot offsets when slots differ in size (null: slot * blob)
     int64_t n_slots = 0;                  ///< E-6: how many (for the device copy)
     int64_t blob = 0;
+    bool mixed_device_plan = false;     ///< single-GPU, zero PCIe share, synchronized residency only
 };
 
 class Verifier {
@@ -85,6 +86,7 @@ public:
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+    bool copy_logit(int row, int token, float& host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per
     /// request; greedy by default.  The sampling itself runs OUTSIDE the captured graph - its
@@ -155,6 +157,10 @@ public:
     // Greedy only, no drafts (MTP) in a batch window.  `init_slots` once after `init` (S <= max_t); a layer
     // split's stages each get their own sessions, and run_slots/commit_slots continue into the next stage.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
+    // Select a slot for ordinary single-sequence run/commit, including the solo sampler and tap layout.
+    // Only used between quiescent single-device requests. Each session owns its address-bound graphs.
+    bool begin_slot_tail(int slot, unsigned row_sizes, std::string& err);
+    void end_slot_tail();
     int n_slots() const { return (int) slots_.size(); }
     /// One batch window over slots [0, S): tokens[s] at positions pos[s]; out[s] = the greedy pick after it.
     bool run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
@@ -163,6 +169,11 @@ public:
     /// listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
                        int32_t* out, std::string& err);
+    // A single-slot window under a frozen expert loan may run alongside a prompt
+    // only with its already captured verify and commit graphs.
+    bool cached_slot_window(int slot, int64_t pos, int count);
+    /// Prepare address-bound graphs at a quiescent point. No forward pass, sampling or slot commit is run.
+    bool prepare_slot_widths(int slot, int max_count, bool& out_of_memory, std::string& err);
     /// Keep every row of the last batch window.
     bool commit_slots(std::string& err);
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
@@ -266,7 +277,7 @@ public:
     /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
     /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
-    void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
+    void set_pcie_mode(int mode) { pcie_mode_ = mode; sink_.pcie_mode = mode; }
     /// Called before every window this verifier launches (run, the batch and pipelined launches): the device's
     /// residency table catches up with the host's (the adaptive tier's evictions, STRATA_ADAPT_FETCH's admissions).
     /// It gets this verifier's stream; false (with the message in `err`) fails the launch.
@@ -275,12 +286,12 @@ public:
 
     /// The PCIe count of each layer from measured costs (PcieModel) instead of a fixed share: the spin kernels stamp
     /// each step's GPU work (the plan's arrival, the PCIe part's start, the wait for the CPU's rows; GPU clock), the host
-    /// times its pool, and after each window *model (the dispatch's) takes the costs. One GPU, no batch slots. Set
-    /// before `init` (the stamps are captured). `paused`: a request's own --pcie-frac holds meanwhile.
-    void set_pcie_balance(PcieModel* model) { bal_ = model; }
+    /// times its pool, and after each window *model (the dispatch's) takes the costs. Set before `init`.
+    /// The batch-only arm samples eligible two-slot windows. Per-request PCIe settings use the baseline graph.
+    void set_pcie_balance(PcieModel* model, bool batch_only = false) { bal_ = model; batch_balance_ = batch_only; }
     void pause_pcie_balance(bool paused) {
         bal_paused_ = paused;
-        if (bal_ != nullptr && m_bal_ != nullptr) bal_->on = !paused;
+        if (bal_ != nullptr && m_bal_ != nullptr) bal_->on = !batch_balance_ && !paused;
     }
     bool pcie_balance_on() const { return bal_ != nullptr && m_bal_ != nullptr; }
 
@@ -290,7 +301,14 @@ public:
     /// window), as one line; empty when off.
     std::string profile_report();
 
+    // Completed FFN output averaged over all GR streams; configure before init.
+    void set_taps(const std::vector<int>& layers) { tap_layers_ = layers; }
+    const float* tap_dev() const { return tap_dev_; }
+    bool tapping() const { return tap_dev_ != nullptr; }
+
 private:
+    std::vector<int> tap_layers_, tap_slot_;
+    float* tap_dev_ = nullptr;
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
@@ -306,7 +324,7 @@ private:
     int last_rows_[8] = {};                ///< the slots of the last batch window's rows
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
-        k.push_back(ar_off_ ? 1 : 0);
+        k.push_back((ar_off_ ? 1 : 0) | (batch_pcie_window_ ? 2 : 0));
         return k;
     }
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {
@@ -328,12 +346,13 @@ private:
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[8] = {};
-    bool capture_batch(const int* rows, int S, int hbase, std::string& err);
+    bool capture_batch(const int* rows, int S, int hbase, std::string& err, bool* out_of_memory = nullptr);
+    bool prepare_batch_layout(const int* rows, int S, int hbase, std::string& err, bool* out_of_memory = nullptr);
     /// Free the graph pair of the least recently used batch layout other than `keep` (`evicted`: there was one).
     bool evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err);
     /// cudaGraphInstantiate; out of VRAM, batch layouts other than `key` are evicted (LRU) until it fits.
     bool instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key, const char* what,
-                              std::string& err);
+                              std::string& err, bool* out_of_memory = nullptr);
     void collect_profile();   ///< STRATA_VERIFY_PROFILE: add the last window's stamps to prof_sum_
     void accumulate_profile(const unsigned long long* stamps);   ///< one window's stamps (host copy) into prof_sum_
     // pipelined windows (pl_launch ...)
@@ -348,7 +367,7 @@ private:
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;
     int32_t pl_prev_[2] = {-1, -1};
     std::vector<uint32_t> pl_ple_rows_;   ///< the window's PLE rows (T x PLE_N_HEADS), gathered when layer 0 is served
-    bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
+    bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err, bool* out_of_memory = nullptr);
     bool stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, std::string& err);
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
@@ -388,6 +407,8 @@ private:
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
+    bool commits_inline(int rows, bool batch) const;
+    bool pipelined_commits_ = false;
     bool record_window(int T, cudaStream_t cs, std::string& err);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
     // per layer and token group, written to mapped memory (null when the trace is off)
@@ -424,9 +445,21 @@ private:
     cudaStream_t df_side_[2] = {};
     cudaEvent_t df_fork_ = nullptr;
     cudaEvent_t df_join_[2] = {};
+    bool snapshot_batch_ = false, snapshot_overlap_ = false;
+    cudaStream_t snapshot_cs_ = nullptr;
+    cudaEvent_t snapshot_fork_ = nullptr, snapshot_join_ = nullptr;
     cudaGraphExec_t exec_[9] = {};
     cudaGraphExec_t exec_nr_[9] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
     cudaGraphExec_t commit_exec_ = nullptr;
+    struct SlotTailGraphs {
+        cudaGraphExec_t exact[9]{}, nonresident[9]{}, commit{};
+    };
+    std::vector<SlotTailGraphs> slot_tail_graphs_;
+    SessionState slot_tail_view_;
+    SessionState* main_tail_session_ = nullptr;
+    int active_tail_slot_ = -1;
+    void swap_tail_graphs(SlotTailGraphs& graphs);
+    void clear_tail_graphs();
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
@@ -451,6 +484,10 @@ private:
     std::vector<char> bal_ok_;
     PcieModel* bal_ = nullptr;
     bool bal_paused_ = false;
+    bool batch_balance_ = false;
+    bool batch_pcie_window_ = false;   ///< latched with the row layout until its commit, including graph lookup
+    int pcie_mode_ = 0;                ///< requested mode outside that window, which uses the copy engine
+    cudaError_t batch_dma_error_ = cudaSuccess;
     void pcie_balance_window(int64_t steps, int G);
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;

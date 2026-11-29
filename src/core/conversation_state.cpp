@@ -189,6 +189,42 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
+    if (!sync(error)) return false;
+    for (size_t j = 0; j < owned_qsa(ss); ++j)
+        if (!qsa_host_trim(owned(ss, j), tokens, error, true)) return false;
+    return true;
+}
+
+bool conversation_slot_copy(const SessionState& from, SessionState& to, const ModelGeometry& g,
+                            const std::vector<int32_t>& ids, const ConversationCheckpoint* at,
+                            std::string& error, SlotCopyPart part) {
+    const size_t tokens = ids.size();
+    ConversationStateSizes z{}, target{};
+    if (from.layer_lo != to.layer_lo || from.layer_hi != to.layer_hi ||
+        from.qsa_ord0 != to.qsa_ord0 || from.qsa_alloc != to.qsa_alloc ||
+        from.gdn_ord0 != to.gdn_ord0 || from.gdn_alloc != to.gdn_alloc ||
+        bool(from.ple_hist) != bool(to.ple_hist))
+        return fail(error, "slot copy between incompatible session carves");
+    if (!checkpoint_targets(from, g, tokens, z, error) || !checkpoint_targets(to, g, tokens, target, error))
+        return false;
+    if (at && (part != SlotCopyPart::full || at->ids != ids || !conversation_checkpoint_validate(*at, to, g, error)))
+        return fail(error, "slot copy checkpoint does not match the prefix");
+    for (size_t j = 0; j < owned_qsa(from); ++j)
+        if (!conversation_kv_copy(owned(from, j), owned(to, j), g, (int64_t) tokens, true, error, part)) return false;
+    if (part == SlotCopyPart::immutable_prefix) return sync(error);
+    // The current indexer block might already hold later cells in the source slot.
+    // A checkpoint restores its spare pooled row AFTER the K/V copy.
+    if (at) return conversation_checkpoint_restore(*at, to, g, error);
+    if (!copy(to.gdn_state, from.gdn_state, z.gdn, error) ||
+        !copy(to.ple_hist, from.ple_hist, from.ple_hist ? z.ple : 0, error)) return false;
+    for (size_t j = 0; j < owned_qsa(from); ++j) {
+        const auto& a = owned(from, j);
+        const auto& b = owned(to, j);
+        if (!copy(b.idx_tail, a.idx_tail, z.tail, error) || !copy(b.idx_dead, a.idx_dead, z.dead, error) ||
+            !copy(b.idx_block_pos, a.idx_block_pos, z.block_pos, error)) return false;
+    }
+    to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;
+    to.ple_prev[1] = tokens >= 1 ? ids[tokens - 1] : -1;
     return sync(error);
 }
 

@@ -45,6 +45,7 @@ import threading
 import time
 import urllib.request
 import uuid
+from dataclasses import dataclass
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -552,6 +553,45 @@ def btrace(*a):
         print("[batch-trace]", threading.get_ident() % 10000, *a, file=sys.stderr, flush=True)
 
 
+_http_timing = threading.local()
+
+
+class _HttpTiming:
+    """One opt-in Responses TTFT record, including the interval before tokenization and the first flushed delta."""
+    def __init__(self):
+        self.owner = threading.get_ident()
+        self.start = time.perf_counter_ns()
+        self.points = {}
+        self.tokens = self.slot = None
+        self.closed = False
+        try:
+            import resource
+            self.usage = lambda: resource.getrusage(resource.RUSAGE_THREAD)
+            self.base = self.usage()
+        except (ImportError, AttributeError, OSError, ValueError):
+            self.usage = None
+        self.cpu = time.thread_time_ns()
+
+    def mark(self, name):
+        if self.closed or name in self.points:
+            return
+        point = {"ms": round((time.perf_counter_ns() - self.start) / 1e6, 3)}
+        if threading.get_ident() == self.owner:
+            point["cpu_ms"] = round((time.thread_time_ns() - self.cpu) / 1e6, 3)
+            if self.usage:
+                u = self.usage()
+                point.update(minflt=u.ru_minflt - self.base.ru_minflt, majflt=u.ru_majflt - self.base.ru_majflt,
+                             voluntary_switches=u.ru_nvcsw - self.base.ru_nvcsw, involuntary_switches=u.ru_nivcsw - self.base.ru_nivcsw)
+        self.points[name] = point
+
+    def finish(self, name):
+        if not self.closed:
+            self.mark(name)
+            self.closed = True
+            print("[strata] http_timing " + json.dumps({"http_start_ns": self.start, "tokens": self.tokens,
+                    "slot": self.slot, "points": self.points}, separators=(",", ":")), file=sys.stderr, flush=True)
+
+
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 
 
@@ -559,6 +599,19 @@ EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default -
 # finished, #267): the process may stay alive and even print DONE, but it must not take another request.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
+
+
+@dataclass(eq=False)
+class _PrefillLane:
+    prompt: list[int]
+    cancel: threading.Event
+    generation: int
+    arrived: float
+    slot: int | None = None
+    done: bool = False
+    error: Exception | None = None
+    timing: _HttpTiming | None = None
+    primed_rows: int = 0
 
 
 class StrataEngine:
@@ -576,6 +629,9 @@ class StrataEngine:
 
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
     # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
+    token_delivery = None
+    batch_direct_admit = False
+
     @property
     def last(self):
         if self.batch:
@@ -595,6 +651,10 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died (issue #27)
+        self.token_delivery = None
+        if (env or {}).get("STRATA_TOKEN_DELIVERY_TRACE", os.environ.get("STRATA_TOKEN_DELIVERY_TRACE")) == "1":
+            from serve.token_delivery import TokenDelivery
+            self.token_delivery = TokenDelivery()
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
@@ -636,7 +696,14 @@ class StrataEngine:
             except OSError:
                 pass
         self.max_context = 0                             # before the new process is visible: never its predecessor's
-        self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+        command = [exe, "--serve", *args]
+        if env and env.get("STRATA_RAW_MODEL_DIR"):
+            pack = paths.get("--pack")
+            if not pack:
+                raise ValueError("Raw ModelOpt loading requires --pack pointing to the runtime metadata directory")
+            command = [env.get("STRATA_RAW_PYTHON") or sys.executable, str(ROOT / "tools/pack_modelopt_dense.py"),
+                       "--model", env["STRATA_RAW_MODEL_DIR"], "--out", pack, "--exec-dense", "--", *command]
+        self.proc = popen("the Strata engine", command, cwd=cwd, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
         contain(self.proc)                               # ends with the server, however it ends (Windows)
         # the READY read has a timeout (#1317): the lines come from a thread, up to READY, so the rest of the stream
@@ -713,12 +780,36 @@ class StrataEngine:
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
+        self._pair_waiter = None
+        self._pair_slots = {}
+        self.pair_wait_s = 0.0
+        self.pair_grace_s = 0.0
+        self.pair_short_first = (env or {}).get("STRATA_PAIRED_PREFILL_SHORT_FIRST") == "1"
+        self.batch_direct_admit = self.batch >= 2 and str((env or {}).get(
+            "STRATA_BATCH_DIRECT_ADMIT", os.environ.get("STRATA_BATCH_DIRECT_ADMIT", ""))) == "1"
+        if self.batch_direct_admit:
+            self.info["direct_batch_admissions"] = 0
+        if self.info.get("paired_prefill") == 1:
+            try:
+                wait_ms = float((env or {}).get("STRATA_PAIRED_PREFILL_WAIT_MS", 2000))
+            except (TypeError, ValueError):
+                wait_ms = 2000
+            self.pair_wait_s = max(0.0, wait_ms) / 1000 if math.isfinite(wait_ms) else 0.0
+            try:
+                grace_ms = float((env or {}).get("STRATA_PAIRED_PREFILL_GRACE_MS", 0))
+            except (TypeError, ValueError):
+                grace_ms = 0.0
+            if math.isfinite(grace_ms):
+                self.pair_grace_s = min(self.pair_wait_s, max(0.0, min(100.0, grace_ms)) / 1000)
+            self.info.update(paired_prefill_attempts=0, paired_prefill_batches=0, paired_prefill_tokens=0,
+                             paired_prefill_peer_timeouts=0)
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
         # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
         # new lists.
         if "slot_cv" not in self.__dict__:
             self.slot_cv = threading.Condition()
+            self._pair_http = 0                         # accepted inference requests, including tokenization
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.ctl_epoch = 0                          # how often the control lines were taken
@@ -747,6 +838,8 @@ class StrataEngine:
                 except OSError:
                     pass
                 break                           # publish EOF, never the trailing DONE
+            if self.token_delivery and proc is self.proc:
+                self.token_delivery.wire(line)
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     slot_q[int(line.split()[1])].put(line)
@@ -980,6 +1073,8 @@ class StrataEngine:
         btrace("send>", text[:60])
         try:
             with self.wlock:
+                if self.token_delivery:
+                    self.token_delivery.command(text)
                 self.proc.stdin.write(text + "\n")
                 self.proc.stdin.flush()
         except (OSError, AttributeError):                # the pipe is gone (or a restart's close() took the process):
@@ -1105,13 +1200,14 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, paired=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first."""
         entry = [plen]
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
+            self.slot_cv.notify_all()
         beat = time.monotonic()
         try:
             while True:
@@ -1121,9 +1217,14 @@ class StrataEngine:
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    turn = (self._pair_turn(paired) and
+                            (after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1))
                 if turn and self.ctl.acquire(timeout=0.5):
-                    if self.alive():
+                    # A pair can reserve both slots while this thread is inside acquire(). An unrelated request
+                    # holding control while it waits for one of them would block their BGENP admissions.
+                    with self.slot_cv:
+                        turn = self._pair_turn(paired)
+                    if self.alive() and turn:
                         break
                     self.ctl.release()                  # it died (or is being restarted) while this one was getting
                     turn = False                        # the lines: not the engine this request was meant for
@@ -1163,6 +1264,182 @@ class StrataEngine:
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
 
+    PAIR_MIN_PROMPT = 8192
+
+    def _pair_turn(self, lane):
+        if not self._pair_slots:
+            return True
+        if lane is None or self._pair_slots.get(lane.slot) is not lane:
+            return False
+        if not self.pair_short_first:
+            return True
+        # A short unmatched tail can deliver the first token and start decoding while its peer reads.
+        ready = (p for p in self._pair_slots.values() if not p.cancel.is_set())
+        return lane is min(ready, key=lambda p: (len(p.prompt) - p.primed_rows, len(p.prompt), p.arrived), default=None)
+
+    def _drop_pair_lane(self, lane):
+        """Under slot_cv, release only a reservation still owned by this generation and request."""
+        if self._pair_waiter is lane:
+            self._pair_waiter = None
+        if self._pair_slots.get(lane.slot) is lane:
+            self._pair_slots.pop(lane.slot)
+            self.slot_busy[lane.slot] = False
+            self.slot_live[lane.slot] = None
+        self.slot_cv.notify_all()
+
+    def _run_paired_prefill(self, lanes, proc, lines):
+        """One control transaction shared by two independent request threads. Drain its terminal reply even if
+        either HTTP consumer leaves. Tokens and request sampling first enter the response stream in BGENP."""
+        error, counts = None, None
+        try:
+            a, b = lanes
+            command = (f"BPAIR {a.slot} {b.slot} {len(a.prompt)} {len(b.prompt)} " +
+                       " ".join(",".join(map(str, lane.prompt)) for lane in lanes))
+            with self.wlock:
+                for lane in lanes:
+                    if lane.timing:
+                        lane.timing.slot = lane.slot
+                        lane.timing.mark("bpair_write")
+                proc.stdin.write(command + "\n")
+                proc.stdin.flush()
+            silence = float(self.silence_s or 0)
+            limit = silence + sum(min(len(l.prompt), PP_CHUNK_MAX) for l in lanes) / PP_FLOOR_TOK_S
+            while True:
+                try:
+                    line = lines.get(timeout=limit if silence > 0 else None)
+                except queue.Empty:
+                    if self.proc is proc:
+                        raise self._silent("the engine did not answer BPAIR")
+                    raise EngineDied("the engine restarted during BPAIR")
+                if line is None:
+                    raise EngineDied("the engine stopped during BPAIR")
+                if line.startswith(("INFO ", "WARN ", "PP ")):
+                    continue
+                fields = line.split()
+                if fields == ["BPAIR_SKIP"]:
+                    break
+                if fields[:1] == ["ERR"]:
+                    raise ValueError(line[4:].strip())
+                if (len(fields) != 3 or fields[0] != "BPAIRED" or
+                        not all(n.isdigit() and 0 < int(n) < len(l.prompt) for n, l in zip(fields[1:], lanes))):
+                    if self.proc is proc:
+                        raise self._silent("invalid engine response to BPAIR: " + line.strip()[:100])
+                    raise EngineDied("the engine restarted during BPAIR")
+                counts = [int(n) for n in fields[1:]]
+                break
+        except (OSError, ValueError, EngineDied) as exc:
+            error = EngineDied("the engine pipe closed during BPAIR") if isinstance(exc, OSError) else exc
+        finally:
+            with self.slot_cv:
+                if self.proc is proc:
+                    self.info["paired_prefill_attempts"] += 1
+                    self.info["paired_prefill_batches"] += int(counts is not None)
+                    self.info["paired_prefill_tokens"] += sum(counts or ())
+                    if hasattr(self.log, "write") and not self.log.closed:
+                        outcome = "error" if error else "primed" if counts else "skip"
+                        try:
+                            self.log.write(f"[strata] paired prefill {outcome} prompt_tokens="
+                                           f"{len(lanes[0].prompt)},{len(lanes[1].prompt)} primed={counts or []} "
+                                           f"arrival_skew_ms={1000 * (lanes[1].arrived - lanes[0].arrived):.1f}\n")
+                            self.log.flush()
+                        except (OSError, ValueError):
+                            pass
+                for i, lane in enumerate(lanes):
+                    if lane.timing:
+                        lane.timing.mark("bpair_reply")
+                    lane.done, lane.error = True, error
+                    if self.proc is proc and self.gen == lane.generation:
+                        if counts is not None:
+                            lane.primed_rows = counts[i]
+                            self.slot_held[lane.slot] = lane.prompt[:counts[i]]
+                        elif error is not None:
+                            self.slot_held[lane.slot] = []
+                    if counts is None or lane.cancel.is_set():
+                        self._drop_pair_lane(lane)
+                self.ctl.release()
+                self.slot_cv.notify_all()
+
+    def _paired_prompt(self, prompt, keys, cancel, embeddings):
+        if (self.batch != 2 or self.info.get("paired_prefill") != 1 or embeddings or
+                len(prompt) < self.PAIR_MIN_PROMPT or self.pair_wait_s <= 0 or
+                any(k in keys for k in (" pin=", " cvec=", " pcie_frac=", " aux_cpus=", " ckpt="))):
+            return None
+        lane = _PrefillLane(prompt, cancel, self.gen, time.monotonic())
+        lane.timing = getattr(_http_timing, "active", None)
+        if lane.timing:
+            lane.timing.mark("pair_rendezvous")
+        retained = False
+        deadline = time.monotonic() + self.pair_wait_s
+        try:
+            with self.slot_cv:
+                if self._pair_http == 1 and self.pair_grace_s:
+                    # Two simultaneous connections can enter their HTTP handlers several milliseconds apart.
+                    self.slot_cv.wait_for(lambda: self._pair_http != 1 or self.waiting or any(self.slot_busy) or
+                                          self.ctl.locked() or cancel.is_set() or self.gen != lane.generation,
+                                          timeout=self.pair_grace_s)
+                    if self.gen != lane.generation:
+                        raise EngineDied("the engine stopped during paired admission")
+                    if lane.timing:
+                        lane.timing.mark("pair_grace_end")
+                if self._pair_http < 2 or self.waiting or any(self.slot_busy) or self.ctl.locked() or cancel.is_set():
+                    return None
+                peer = self._pair_waiter
+                if peer is not None and peer.cancel.is_set():
+                    self._drop_pair_lane(peer)
+                    peer = None
+                if peer is None:
+                    self._pair_waiter = lane
+                elif self.ctl.acquire(blocking=False):
+                    self._pair_waiter = None
+                    for request in (peer, lane):
+                        slot = request.slot = self.pick_slot(request.prompt)
+                        self.slot_busy[slot] = True
+                        self._pair_slots[slot] = request
+                        self.slot_live[slot] = {"slot": slot, "state": "reading", "prompt_tokens": len(request.prompt),
+                                                "generated": 0, "started": time.time(), "first_token": None}
+                    try:
+                        threading.Thread(target=self._run_paired_prefill,
+                                         args=((peer, lane), self.proc, self.lines), daemon=True).start()
+                    except RuntimeError:
+                        for request in (peer, lane):
+                            request.done = True
+                            self._drop_pair_lane(request)
+                        self.ctl.release()
+                        return None
+                    self.ctl_epoch += 1
+                    self.slot_cv.notify_all()
+                else:
+                    return None
+
+            beat = time.monotonic()
+            while True:
+                with self.slot_cv:
+                    if cancel.is_set():
+                        return None
+                    if self.gen != lane.generation or not self.alive():
+                        raise EngineDied("the engine stopped during paired admission")
+                    if lane.done:
+                        if lane.error:
+                            raise type(lane.error)(str(lane.error))
+                        retained = self._pair_slots.get(lane.slot) is lane
+                        return lane if retained else None
+                    timeout = 0.25
+                    if lane.slot is None:
+                        timeout = min(timeout, deadline - time.monotonic())
+                        if timeout <= 0:
+                            self.info["paired_prefill_peer_timeouts"] += 1
+                            return None
+                        if self._pair_http < 2 or self.waiting or self.ctl.locked():
+                            return None
+                    self.slot_cv.wait(timeout=timeout)
+                if time.monotonic() - beat >= 10.0:
+                    beat = time.monotonic()
+                    yield None
+        finally:
+            if not retained:
+                with self.slot_cv:
+                    self._drop_pair_lane(lane)
+
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
@@ -1177,20 +1454,39 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
+        direct_eligible = self.batch_direct_admit and not embeddings and not any(
+            flag in keys for flag in (" penalty_repeat=", " penalty_freq=", " penalty_present=", " pin=", " cvec=",
+                                      " pcie_frac=", " aux_cpus=", " ckpt="))
+        stay_in_slot = False
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
-        ok = yield from self._take_control(cancel, len(prompt))
-        if not ok:
-            return
-        holding, born = True, self.gen                  # (the engine it now has the control lines of)
-        btrace("ctl acquired")
+        holding = False
         slot, gen0, reserved = None, None, None
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         yields, solo_again = 0, 0
+        paired = None
         try:
+            paired = yield from self._paired_prompt(prompt, keys, cancel, embeddings)
+            if cancel.is_set():
+                return
+            ok = yield from self._take_control(cancel, len(prompt), paired=paired)
+            if not ok:
+                return
+            holding, born = True, self.gen
+            btrace("ctl acquired")
+            if paired is not None:
+                with self.slot_cv:
+                    if self._pair_slots.get(paired.slot) is not paired:
+                        raise EngineDied("the engine restarted before the paired prompt could continue")
+                    slot = paired.slot
+                    self._pair_slots.pop(slot)
+                    self._yielded = None
+                    self.slot_cv.notify_all()
+                if cancel.is_set():
+                    return
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
                     ok = yield from self._take_control(cancel, len(prompt))
@@ -1199,6 +1495,16 @@ class StrataEngine:
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
+                    if direct_eligible and not out and slot is None and self._pair_http >= 2:
+                        # A peer has already arrived, even if it is still reading JSON or tokenizing.
+                        # Both can start in their normal slot without a solo STOP and prompt replay.
+                        stay_in_slot = True
+                        if alone and left > 1:
+                            self.info["direct_batch_admissions"] += 1
+                            print(f"[strata] direct batch admission prompt_tokens={len(prompt)} peers={self._pair_http - 1}",
+                                  file=sys.stderr, flush=True)
+                    if stay_in_slot:
+                        alone = False
                 if alone and left > 1:
                     head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
@@ -1270,11 +1576,17 @@ class StrataEngine:
                         holding, born = True, self.gen                  # (the engine it now has the control lines of)
                     while not self.slot_q[slot].empty():
                         self.slot_q[slot].get_nowait()
-                    head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"
-                    live = {"slot": slot, "state": "reading", "prompt_tokens": len(prompt), "generated": 0,
-                            "started": time.time(), "first_token": None}
+                    verb = "BGENP" if paired is not None else "BGEN"
+                    head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"{verb} {slot} {left}{keys}"
+                    live = self.slot_live[slot] if paired is not None else None
+                    if live is None:
+                        live = {"slot": slot, "state": "reading", "prompt_tokens": len(prompt), "generated": 0,
+                                "started": time.time(), "first_token": None}
                     self.slot_live[slot] = live
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    if paired is not None and paired.timing:
+                        paired.timing.mark("bgenp_flushed")
+                    paired = None
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
@@ -1286,7 +1598,8 @@ class StrataEngine:
                             out.append(t)
                             yield t
                         if x is None:
-                            if (not asked and not embeddings and yields < self.YIELDS_MAX and
+                            # A primed admission carries the original read time and token count until its first token.
+                            if (verb != "BGENP" and not asked and not embeddings and yields < self.YIELDS_MAX and
                                     self._shorter_waiting(len(prompt))):
                                 self._send(f"BYIELD {slot}")
                                 asked = True
@@ -1329,8 +1642,8 @@ class StrataEngine:
                                 stop_sent = True
                             continue
                         yield t
-                        if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
-                                                                                  embeddings):
+                        if not stay_in_slot and not going_solo and not stop_sent and self._may_go_solo(
+                                int(max_new) - len(out), solo_again, embeddings):
                             self._send(f"BSTOP {slot}")         # alone now: on with the drafts (below)
                             going_solo = True
                     elif line.startswith("BDONE "):
@@ -1359,6 +1672,9 @@ class StrataEngine:
                             break
                         return
         finally:
+            if paired is not None:
+                with self.slot_cv:
+                    self._drop_pair_lane(paired)
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
             try:
@@ -1379,11 +1695,11 @@ class StrataEngine:
                 self.last = {**self.last, "reused": reused0}
             if holding:
                 self.ctl.release()
-            if reserved is not None:
+            if reserved is not None and self.gen == born:
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
                     self.slot_cv.notify_all()
-            if slot is not None:
+            if slot is not None and self.gen == born:
                 self.slot_live[slot] = None
                 self.slot_used[slot] = time.time()
                 if phase == "slot":
@@ -1439,6 +1755,13 @@ class StrataEngine:
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
+        generated = self._generate(ids, max_new, sampling, cancel, embeddings)
+        if self.token_delivery:
+            yield from self.token_delivery.follow(generated)
+        else:
+            yield from generated
+
+    def _generate(self, ids, max_new, sampling, cancel, embeddings):
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         if getattr(self, "batch", 0):
@@ -1450,7 +1773,10 @@ class StrataEngine:
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         try:
-            self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+            line = f"{head} {','.join(str(int(t)) for t in ids)}"
+            if self.token_delivery:
+                self.token_delivery.command(line)
+            self.proc.stdin.write(line + "\n")
             self.proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
@@ -2444,6 +2770,8 @@ class Service:
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
+        self.http_timing = os.environ.get("STRATA_HTTP_TIMING") == "1"
+        self.warm_tokenizer_on_load = os.environ.get("STRATA_TOKENIZER_WARM_ON_LOAD") == "1"
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -2609,6 +2937,12 @@ class Service:
         except Exception:
             return None
 
+    def warm_tokenizer(self):
+        if self.warm_tokenizer_on_load and hasattr(self.tok, "touch_tables"):
+            start = time.monotonic()
+            self.tok.touch_tables()
+            print(f"[strata] tokenizer tables ready in {time.monotonic() - start:.3f} s", flush=True)
+
     def ensure_loaded(self):
         """Start the engine if it is not running (unloaded, or it died - issue #27), after the before_load hook and
         the free-VRAM check.  The caller holds self.fifo."""
@@ -2652,6 +2986,7 @@ class Service:
             if vision_started:
                 self.vision.unload()
             raise
+        self.warm_tokenizer()
         print("[strata] the engine is running again", flush=True)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # #533: the reserve asked for last
             try:
@@ -2993,15 +3328,24 @@ class Service:
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens."""
+        timing = getattr(_http_timing, "active", None)
+        if timing:
+            timing.mark("render_start")
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
+        if timing:
+            timing.mark("encode_start")
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
-            return self.prompts.encode(prompt, plain)
-        return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
-            self.tok.encode(prompt, parse_special=True)
+            ids = self.prompts.encode(prompt, plain)
+        else:
+            ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else self.tok.encode(prompt, parse_special=True)
+        if timing:
+            timing.tokens = len(ids)
+            timing.mark("encode_done")
+        return ids
 
     def _note_unreadable_tool_images(self, messages):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
@@ -3328,6 +3672,8 @@ class Service:
                                     yield "ping", None
                                     continue
                                 n += 1
+                                if n == 1 and (http_timing := getattr(_http_timing, "active", None)):
+                                    http_timing.mark("first_native_token")
                                 if trace is not None and trace["first_token_s"] is None:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
@@ -4432,8 +4778,23 @@ def make_handler(svc: Service):
                 except GpuBusy as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 return
+            # The other request may still be receiving its body or tokenizing. A single HTTP request takes the
+            # solo path immediately, without a rendezvous delay.
+            pair_engine = None
+            timing = None
+            if svc.http_timing and path == "/v1/responses":
+                timing = _http_timing.active = _HttpTiming()
+            if (path in ("/v1/chat/completions", "/v1/messages", "/v1/responses") and
+                    ((getattr(svc.engine, "info", None) or {}).get("paired_prefill") == 1 or
+                     getattr(svc.engine, "batch_direct_admit", False))):
+                pair_engine = svc.engine
+                with pair_engine.slot_cv:
+                    pair_engine._pair_http += 1
+                    pair_engine.slot_cv.notify_all()
             try:
                 req = json.loads(self._body() or b"{}")
+                if timing:
+                    timing.mark("body_json")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
@@ -4518,6 +4879,13 @@ def make_handler(svc: Service):
                 self._note(outcome="disconnected")
                 raise                                        # as before #332: the server's own handling
             finally:
+                if timing:
+                    timing.finish("request_ended")
+                    _http_timing.active = None
+                if pair_engine is not None:
+                    with pair_engine.slot_cv:
+                        pair_engine._pair_http -= 1
+                        pair_engine.slot_cv.notify_all()
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
                 if self.watch_done is not None:
                     self.watch_done.set()
@@ -4856,6 +5224,9 @@ def make_handler(svc: Service):
                 return self._json(200, result)
             self._sse()
             last = time.monotonic()
+            timing = getattr(_http_timing, "active", None)
+            if timing:
+                timing.mark("sse_headers")
 
             def send(e):
                 self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
@@ -4875,6 +5246,11 @@ def make_handler(svc: Service):
                         send(e)
                         last = time.monotonic()
                     self.wfile.flush()
+                    if timing and e and e.get("delta") and e["type"] in ("response.output_text.delta",
+                            "response.reasoning_text.delta", "response.reasoning_summary_text.delta",
+                            "response.function_call_arguments.delta", "response.custom_tool_call_input.delta"):
+                        timing.finish("first_sse_delta")
+                        timing = None
             except OSError:
                 self._note(outcome="disconnected")
                 cancel.set()                                 # client went away: stop the engine
@@ -5440,6 +5816,9 @@ def main() -> int:
         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
         types = json.loads((tpath / "token_type.json").read_text())
         tok = ST.Tokenizer(tokens, merges, types)
+        # main() serves until shutdown. Release the parser's dictionary and merge
+        # strings before the native process pins its expert and context storage.
+        del vocab, merges, tokens, types
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.engine == "strata":
         if not cfg:
@@ -5514,6 +5893,12 @@ def main() -> int:
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    if "STRATA_HTTP_TIMING" in (cfg.get("env") or {}):
+        svc.http_timing = str(cfg["env"]["STRATA_HTTP_TIMING"]) == "1"
+    if "STRATA_TOKENIZER_WARM_ON_LOAD" in (cfg.get("env") or {}):
+        svc.warm_tokenizer_on_load = str(cfg["env"]["STRATA_TOKENIZER_WARM_ON_LOAD"]) == "1"
+    if svc.loaded():
+        svc.warm_tokenizer()
     svc.codex_thread_titles = cfg.get("codex_thread_titles") is True    # #923: opt-in, off by default
     svc.codex_compaction_cache = cfg.get("codex_compaction_cache") is True   # #924: opt-in, off by default
     try:

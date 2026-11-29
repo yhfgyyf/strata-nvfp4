@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace strata::kernels {
 
@@ -31,6 +32,15 @@ std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
 // graph capture; captured graphs keep the kernels they captured.
 void native_mmvq_set_multi_exact(bool exact);
 bool native_mmvq_multi_exact();
+
+// Q8_0 head view: row_ids are validated device indices into the original weight table.
+// Output order and exact-layout accumulation match gathering those rows first.
+void native_q8_0_mmvq_indexed(const void* weights, const int32_t* row_ids,
+                              const void* x_q8_1, float* y, int n_in, int n_out,
+                              int ncols, void* stream);
+
+// Qwen Q8_0 shape experiment; 0 keeps the measured parent layout. Set before capture.
+void native_mmvq_set_qwen_rows(int rows);
 
 // One quantization may serve multiple weight matrices sharing the same input.
 // Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does

@@ -20,6 +20,12 @@ namespace strata::kernels {
 
 inline constexpr int kVerifyMaxT = 8;
 
+// Device-to-device copies of independent small state. Descriptors are copied into
+// the launch; source/destination allocations must remain alive through replay.
+struct SmallStateCopy { float* dst; const float* src; int64_t count; };
+inline constexpr int kSmallStateCopies = 16;
+void copy_small_states(const SmallStateCopy* copies, int count, void* stream);
+
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written, but with `commit` (one token): it then keeps the token, as gdn_conv_commit.  Bitwise
 /// `fused_gdn_conv_l2` per token.
@@ -62,6 +68,10 @@ void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, in
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr);
+/// Same stable grouping, restricted to resident entries; CPU misses keep their original destination rows.
+void mixed_resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                         int32_t* plan, long long capx, void* stream);
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
 /// copy_i32_from_mapped unless *skip == value.

@@ -41,6 +41,7 @@
 #include "strata/kernels/ple.hpp"
 
 #include <cstdio>
+#include <memory>
 #include <functional>
 
 #include "strata/core/vmm.hpp"
@@ -49,6 +50,7 @@
 #include <string>
 
 namespace strata::core {
+class LazyHostKv;
 
 /// Select pinned CUDA BF16/F32 projections for SSM gates, routing and the sparse indexer.
 /// Configure before session capture; captured graphs retain the selected implementation.
@@ -240,6 +242,7 @@ struct QsaState {
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
     strata::kernels::KvHostPools host;
+    std::shared_ptr<LazyHostKv> lazy_host;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
@@ -323,8 +326,16 @@ inline int qsa_kv_format(const QsaState& st) {
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
+/// STRATA_KV_RESIDENT_PREFIX=1 enables identity residency for ordinary streamed INT8 QSA.
+bool qsa_kv_resident_prefix(const QsaState& st);
+bool qsa_host_ensure(const QsaState& st, int64_t cells, std::string& err);
+int64_t qsa_host_registration_cells(const QsaState& st);
+bool qsa_host_trim(const QsaState& st, int64_t cells, std::string& err, bool already_synchronized = false);
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+/// Session-managed graph replays and prefill reserve their active host extent before enqueueing work.
+uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                        const QsaState* share_rope, int64_t ring_cells, bool allow_lazy_host);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

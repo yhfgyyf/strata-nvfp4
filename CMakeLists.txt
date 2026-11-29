@@ -114,6 +114,26 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
+  add_executable(modelopt_expert_test src/core/modelopt_expert_test.cpp)
+  target_include_directories(modelopt_expert_test PRIVATE include)
+  add_test(NAME modelopt_expert_test COMMAND modelopt_expert_test)
+  add_executable(kv_resident_prefix_test src/kernels/kv_resident_prefix_test.cpp)
+  target_include_directories(kv_resident_prefix_test PRIVATE include)
+  add_test(NAME kv_resident_prefix_test COMMAND kv_resident_prefix_test)
+  add_executable(route_refill_test src/core/route_refill_test.cpp)
+  target_include_directories(route_refill_test PRIVATE include)
+  add_test(NAME route_refill_test COMMAND route_refill_test)
+  add_executable(expert_audit_test src/core/expert_audit_test.cpp)
+  target_include_directories(expert_audit_test PRIVATE include)
+  add_test(NAME expert_audit_test COMMAND expert_audit_test)
+  if(UNIX)
+    add_executable(ple_resident_rows_test src/ngram/ple_resident_rows_test.cpp src/platform/direct_file.cpp src/platform/memory.cpp)
+    target_include_directories(ple_resident_rows_test PRIVATE include)
+    target_link_libraries(ple_resident_rows_test PRIVATE Threads::Threads)
+    add_test(NAME ple_resident_rows_test COMMAND ple_resident_rows_test)
+  endif()
+  add_executable(qsa_prompt_banks_test src/kernels/qsa_prompt_banks_test.cpp)
+  add_test(NAME qsa_prompt_banks_test COMMAND qsa_prompt_banks_test)
 endif()
 
 if(STRATA_HIP_GFX906)
@@ -323,6 +343,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/elementwise.cu
                           src/kernels/cuda/bf16_gemv.cu
                           src/kernels/cuda/native_mmvq.cu
+                          src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/native_bf16.cu
                           src/kernels/cuda/native_gr_norm.cu
                           src/kernels/cuda/native_moe.cu
@@ -445,7 +466,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/remote_expert_opt.cu
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
+    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -832,6 +853,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(gdn_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gdn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gdn_parity COMMAND gdn_parity --selftest)
+  add_executable(verify_commit_parity src/kernels/verify_commit_parity.cpp)
+  target_include_directories(verify_commit_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(verify_commit_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME verify_commit_policy COMMAND verify_commit_parity --cpu)
+  add_test(NAME verify_commit_parity COMMAND verify_commit_parity)
 
   add_executable(s2_gemv_q8_parity src/kernels/s2_gemv_q8_parity.cpp)
   target_include_directories(s2_gemv_q8_parity PRIVATE ${_strata_gpu_include_directories})
@@ -1016,6 +1042,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(pinned_shared_test src/core/pinned_shared_test.cpp)
     target_link_libraries(pinned_shared_test PRIVATE strata_core ${_strata_gpu_runtime_target})
     add_test(NAME pinned_shared_test COMMAND pinned_shared_test)
+    if(STRATA_ENABLE_CUDA AND (STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS))
+      find_package(Threads REQUIRED)
+      add_executable(lazy_host_kv_test src/core/lazy_host_kv_test.cpp)
+      target_include_directories(lazy_host_kv_test PRIVATE include ${_strata_gpu_include_directories})
+      target_link_libraries(lazy_host_kv_test PRIVATE Threads::Threads)
+      add_test(NAME lazy_host_kv_test COMMAND lazy_host_kv_test)
+      add_executable(lazy_host_kv_parity src/kernels/lazy_host_kv_parity.cu)
+      target_include_directories(lazy_host_kv_parity PRIVATE include)
+      target_link_libraries(lazy_host_kv_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+      add_test(NAME lazy_host_kv_parity COMMAND lazy_host_kv_parity)
+      set_tests_properties(lazy_host_kv_parity PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
   endif()
 
   # Plan v0.3 P2: the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
@@ -1095,6 +1133,12 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(message_boundary_test src/program/message_boundary_test.cpp)
   target_include_directories(message_boundary_test PRIVATE include)
   add_test(NAME message_boundary_test COMMAND message_boundary_test)
+  add_executable(paired_chunk_plan_test src/program/paired_chunk_plan_test.cpp)
+  target_include_directories(paired_chunk_plan_test PRIVATE include)
+  add_test(NAME paired_chunk_plan_test COMMAND paired_chunk_plan_test)
+  add_executable(pair_wave_test src/prefill/pair_wave_test.cpp)
+  target_include_directories(pair_wave_test PRIVATE include)
+  add_test(NAME pair_wave_test COMMAND pair_wave_test)
   # the serve loop's conversation-cache retention policy (header-only, no library to link)
   add_executable(conv_cache_test src/program/conv_cache_test.cpp)
   target_include_directories(conv_cache_test PRIVATE include)
@@ -1218,6 +1262,19 @@ if(STRATA_NATIVE_EXPERTS)
     endif()
     add_subdirectory(${strata_llamacpp_SOURCE_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
   endif()
+  if(STRATA_GGML_DIR)
+    set(_strata_vendor "${STRATA_GGML_DIR}/vendor")
+  else()
+    set(_strata_vendor "${strata_llamacpp_SOURCE_DIR}/vendor")
+  endif()
+  if(TARGET strata_kernels)
+    set_property(SOURCE src/kernels/ngram.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${_strata_vendor}")
+  endif()
+  if(STRATA_BUILD_CONVERSATION_TESTS)
+    add_executable(modelopt_ple_test src/ngram/modelopt_ple_test.cpp)
+    target_include_directories(modelopt_ple_test PRIVATE include "${_strata_vendor}")
+    add_test(NAME modelopt_ple_test COMMAND modelopt_ple_test)
+  endif()
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
@@ -1299,7 +1356,7 @@ if(STRATA_NATIVE_EXPERTS)
     # #136: the Q2_0 pack's prompt experts on Strata's own int8 kernels (moe_fused.cu, opt-in STRATA_PF_FUSED=1; CUDA
     # only: the HIP branch below keeps MMQ, and an sm_75 device or an sm_75-only build reports them unavailable)
     add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
-                src/prefill/mmq_nvfp4_w4a8.cu src/prefill/mmq_q8_0_xp.cu
+                src/prefill/mmq_nvfp4_w4a8.cu src/prefill/mmq_nvfp4_w4a8_rows.cu src/prefill/mmq_q8_0_xp.cu
                 src/prefill/ggml_cuda_host.cu ${_strata_mmq}/quantize.cu)
     # q8_0: the drafter's matrices (E-9); STRATA_ORCA_Q4KS_MMQ adds q5_0 (#296, in _strata_mmq_types), and
     # STRATA_MMQ_KQUANTS q4_k q5_k q5_1, the experts of Unsloth's UD-Q4_K_XL (docs/UNSLOTH_Q4.md; the dispatch

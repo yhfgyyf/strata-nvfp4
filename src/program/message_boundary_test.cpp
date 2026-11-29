@@ -4,6 +4,12 @@
 
 int main() {
     using strata::program::message_checkpoint_boundary;
+    using strata::program::root_checkpoint_boundary;
+    if (root_checkpoint_boundary(2870, 2048, 1) != 2870 ||
+        root_checkpoint_boundary(2870, 2048, 8192) != -1 ||
+        root_checkpoint_boundary(25000, 2048, 8192) != 24576 ||
+        root_checkpoint_boundary(16384, 2048, 16384) != 16384 ||
+        root_checkpoint_boundary(16384, 0, 8192) != -1) return 1;
     constexpr int64_t token = 248045;
     std::vector<int64_t> ids(33100, 7);
     ids[0] = ids[12] = ids[32800] = ids[33000] = token;

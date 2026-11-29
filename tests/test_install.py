@@ -37,6 +37,23 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(c["parallel"], 1)
         self.assertEqual(c["port"], 30113)
 
+    def test_raw_modelopt_dflash2_uses_original_model_and_bundled_vocabulary(self):
+        a = parser().parse_args(["--model-dir", "/checkpoints/original", "--raw-dflash2", "/draft/weights.pack"])
+        c = config(a, Path("/metadata"), None, Path("/vision"))
+        self.assertNotIn("STRATA_RAW_MODEL_DIR", c["env"])
+        args = c["args"]
+        self.assertEqual(args[args.index("--pack") + 1], "/metadata")
+        self.assertEqual(args[args.index("--ple-gguf") + 1], "/checkpoints/original/model-fp8-mtp-ple.safetensors")
+        self.assertEqual(args[args.index("--draft-model") + 1], "/draft/weights.pack")
+        self.assertEqual(args[args.index("--draft") + 1], "dflash2")
+        self.assertNotIn("--mtp", args)
+        self.assertTrue(Path(args[args.index("--mtp-draft-vocab") + 1]).is_file())
+        a.raw_dense_loader = "memfd"
+        fallback = config(a, Path("/memfd-metadata"), None, Path("/vision"))
+        self.assertIn("/memfd-metadata/ple.stidx", fallback["args"])
+        self.assertEqual(fallback["env"]["STRATA_RAW_MODEL_DIR"], "/checkpoints/original")
+        self.assertEqual(fallback["env"]["STRATA_RAW_PYTHON"], sys.executable)
+
     def test_completed_data_must_match_checkpoint(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "report.json"

@@ -205,6 +205,12 @@ void DirectFile::close() {
 
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 uint64_t DirectFile::size() const { return impl_->size; }
+bool DirectFile::same_file(const DirectFile& other) const {
+    BY_HANDLE_FILE_INFORMATION a{}, b{};
+    return is_open() && other.is_open() && GetFileInformationByHandle(impl_->file, &a) &&
+           GetFileInformationByHandle(other.impl_->file, &b) && a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
+           a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow;
+}
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
@@ -338,6 +344,11 @@ void DirectFile::close() {
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 uint64_t DirectFile::size() const { return impl_->size; }
+bool DirectFile::same_file(const DirectFile& other) const {
+    struct stat a{}, b{};
+    return is_open() && other.is_open() && fstat(impl_->fd, &a) == 0 && fstat(other.impl_->fd, &b) == 0 &&
+           a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {

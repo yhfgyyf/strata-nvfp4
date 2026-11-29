@@ -8,7 +8,7 @@
 
 ## 模型
 
-使用 **NVIDIA Qwen3.8-Flash-Next-NVFP4**，48 层，每层 512 个专家，每个 token 选择 10 个。NVIDIA 权重中的 n-gram／PLE 表以 FP8 存储；运行时直接读取原始文件。主模型不转换为 GGUF。
+使用 **NVIDIA Qwen3.8-Flash-Next-NVFP4**，48 层，每层 512 个专家，每个 token 选择 10 个。n-gram／PLE 表以 FP8 存储，运行时直接读取原始文件。使用 DFlash2 时，引擎也能从 9 个 ModelOpt safetensors 原始分片直读全部 24,576 个专家，加载时在内存中排列原始 4 位编码和缩放因子。
 
 下载地址：
 
@@ -20,12 +20,12 @@
 | 文件 | 大小 |
 |---|---:|
 | 完整模型下载 | 132.73GB（123.62GiB） |
-| 生成的 NVFP4 专家权重 `experts.bin` | 67.95GB（63.28GiB） |
-| 生成的 dense 权重 `dense.bin` | 6.58GB（6.12GiB） |
-| 运行时保留的原始 FP8 PLE／MTP 文件 | 53.72GB（50.03GiB） |
-| 生成的 MTP 与图片权重 | 约 1.73GB |
+| 打包安装生成的 NVFP4 专家权重 `experts.bin` | 67.95GB（63.28GiB） |
+| 打包安装生成的 dense 权重 `dense.bin` | 6.58GB（6.12GiB） |
+| 原始模型中包含的 FP8 PLE／MTP 文件 | 53.72GB（50.03GiB） |
+| 打包安装生成的 MTP 与图片权重 | 约 1.73GB |
 
-GB 使用十进制，GiB 使用二进制。运行数据需要额外生成，连同原始模型、依赖和编译文件，首次安装预留约 **230GB 空闲磁盘**。
+GB 使用十进制，GiB 使用二进制。首次打包安装建议预留约 **230GB 空闲磁盘**，包含原始模型、依赖和编译文件。使用 `--raw-dflash2` 直读时可省去上述两份主模型权重导出文件，合计约 74.5GB，另需提供 DFlash2 草稿模型包。
 
 **权重大小会影响推理速度。** 固定显存预算下，单个专家的权重越大，GPU 能常驻的专家越少。缓存未命中会增加 PCIe 搬运或 CPU 计算，可能大幅降低 prefill 和 decode 吞吐。下载大小不等于显存占用：PLE 在主机侧通过 mmap 读取，dense、KV cache 和工作缓冲也会占用显存。
 
@@ -70,9 +70,21 @@ GB 使用十进制，GiB 使用二进制。运行数据需要额外生成，连�
 
 这两列来自不同配置的独立运行，不是只改变请求槽数的对照。两槽rotation的配对测试中，32K decode相对前后基线均值提升5.5%；8K/128K差异小于基线漂移，prefill基本持平。上方10月12日表是六样本中位数，本表是三次平均值。[测试条件](docs/PERFORMANCE.md#256k-context-comparison)。
 
+### DFlash2 双请求并发
+
+2026-11-29 在上述 48GB RTX 4090 上使用 C16 版本实测。模型加载完后跑一组冷请求，再跑两组热请求。每组同时提交两条请求，前缀复用为零，每条最多输出 256 token。本次使用原始权重、W4A8 prefill、W4A16 decode、32768 的 prefill chunk、两个请求槽和 256K 上下文。[实测 C16 源码](https://github.com/yhfgyyf/strata-nvfp4/commit/5b8593fbca8a7e19552c84138a954e91701d319b)
+
+| 请求组 | 输入 token（A／B） | Prefill（A／B，token/s） | Decode（A／B，token/s） |
+|---|---:|---:|---:|
+| 冷启动 | 28,542 / 16,880 | 2,771.2 / 3,743.6 | 110.9 / 69.5 |
+| 热启动，长度相近 | 28,032 / 28,400 | 2,880.2 / 2,877.8 | 77.6 / 77.9 |
+| 热启动，长度不同 | 41,835 / 30,301 | 2,757.5 / 4,849.2 | 116.5 / 69.0 |
+
+每个速率对应一条请求。Prefill 按请求发出到流式返回首个 token 的实际耗时计算，decode 按其余实际输出 token 数和首 token 到流关闭的耗时计算。
+
 ## 安装
 
-需要 Linux x86-64、Python 3.12、C++ 编译器和 CUDA Toolkit。首次安装需要约 **230GB 空闲磁盘**：约 133GB 原始模型，加上运行数据、依赖和编译文件。准备命令见 [INSTALL.md](docs/INSTALL.md)。
+需要 Linux x86-64、Python 3.12 或更高版本、C++ 编译器和 CUDA Toolkit。环境准备和模型目录设置见 [INSTALL.md](docs/INSTALL.md)。
 
 ```bash
 git clone https://github.com/yhfgyyf/strata-nvfp4.git
@@ -92,7 +104,14 @@ cd strata-nvfp4
 ./setup.sh --skip-download --model-dir /path/to/Qwen3.8-Flash-Next-NVFP4 --start
 ```
 
-安装会编译引擎、校验模型，生成 experts／dense 数据、索引、tokenizer、MTP 和图片编码器。PLE 仍依赖原始 `model-fp8-mtp-ple.safetensors`，保留模型下载目录。
+以上命令使用默认的打包方式。要从已有模型直读专家、dense 和 PLE 权重，可用 `--raw-dflash2` 指定兼容的 DFlash2 草稿模型包。
+
+```bash
+./setup.sh --skip-download --model-dir /path/to/Qwen3.8-Flash-Next-NVFP4 \
+  --raw-dflash2 /path/to/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack --start
+```
+
+请保留原始模型目录，引擎每次启动都通过张量索引定位原始分片。如需保留两套配置，可用 `--config` 为新配置指定单独的文件名。详见[直读安装说明](docs/INSTALL.md#running-from-the-original-nvfp4-checkpoint-with-dflash2)。
 
 也可以把下面这句话交给编码助手：
 
@@ -166,6 +185,11 @@ Responses、图片和工具调用示例见 [API.md](docs/API.md)。对外提供�
 源文件和工具入口见 [CHANGES.md](docs/CHANGES.md)。
 
 ## 更新记录
+
+### 2026-11-29
+
+- 支持配合 DFlash2 草稿模型直读 ModelOpt 专家、dense 和 PLE 权重。
+- 增加双长请求配对 prefill，支持将常驻的 PLE 行锁定在主机内存中。
 
 ### 2026-10-14
 
