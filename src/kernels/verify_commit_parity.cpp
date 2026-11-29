@@ -42,7 +42,10 @@ struct Buffer {
     explicit Buffer(size_t count) : n(count) { check(cudaMalloc(&p, n * sizeof(T))); }
     ~Buffer() { cudaFree(p); }
     Buffer(const Buffer&) = delete;
-    void set(const T* host, size_t count) { check(cudaMemcpy(p, host, count * sizeof(T), cudaMemcpyHostToDevice)); }
+    void set(const T* host, size_t count, cudaStream_t stream) {
+        check(cudaMemcpyAsync(p, host, count * sizeof(T), cudaMemcpyHostToDevice, stream));
+        check(cudaStreamSynchronize(stream));
+    }
     std::vector<T> read(size_t count, size_t offset = 0) const {
         std::vector<T> out(count);
         check(cudaMemcpy(out.data(), p + offset, count * sizeof(T), cudaMemcpyDeviceToHost));
@@ -73,14 +76,16 @@ struct Window {
     Buffer<unsigned char> quant{k::native_q8_1_bytes(value_dim, max_rows)};
     Buffer<int32_t> kept{1};
     std::vector<float> initial_state, initial_conv;
+    cudaStream_t stream = nullptr;
 
     Window() {
+        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         std::mt19937 rng(17);
         std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
         auto fill = [&](Buffer<float>& b, float scale, float bias = 0.0f) {
             std::vector<float> host(b.n);
             for (float& v : host) v = bias + scale * unit(rng);
-            b.set(host.data(), host.size());
+            b.set(host.data(), host.size(), stream);
             return host;
         };
         initial_state = fill(state, 0.3f);
@@ -88,28 +93,30 @@ struct Window {
         fill(qkv, 0.8f); fill(conv_w, 0.5f); fill(z, 0.7f); fill(gamma, 0.1f, 1.0f);
         fill(gate, 0.5f, -0.7f); fill(beta, 0.4f, 0.5f);
     }
+    ~Window() { cudaStreamDestroy(stream); }
     void reset() {
-        state.set(initial_state.data(), state.n);
-        conv.set(initial_conv.data(), conv.n);
+        state.set(initial_state.data(), state.n, stream);
+        conv.set(initial_conv.data(), conv.n, stream);
     }
     void record(int base, int rows, bool inline_commit, bool fused) {
         const int32_t one = 1;
-        kept.set(&one, 1);
+        kept.set(&one, 1, stream);
         k::gdn_conv_l2_multi(conv.p, qkv.p + base * channels, conv_w.p, h.p, channels,
-                             2 * hk, eps, rows, nullptr, 0, inline_commit);
+                             2 * hk, eps, rows, stream, 0, inline_commit);
         k::gdn_step_norm_multi(state.p, h.p, channels, gate.p + base * hv, beta.p + base * hv,
                                z.p + base * value_dim, gamma.p, eps, output.p, hk, hv, rows,
-                               inline_commit ? kept.p : nullptr, nullptr, 0, fused ? quant.p : nullptr);
-        if (!fused) k::native_quantize_q8_1(output.p, quant.p, value_dim, rows, nullptr);
+                               inline_commit ? kept.p : nullptr, stream, 0, fused ? quant.p : nullptr);
+        if (!fused) k::native_quantize_q8_1(output.p, quant.p, value_dim, rows, stream);
     }
     void commit(int base, int32_t count) {
-        kept.set(&count, 1);
-        k::gdn_conv_commit(conv.p, qkv.p + base * channels, channels, kept.p, nullptr);
+        kept.set(&count, 1, stream);
+        k::gdn_conv_commit(conv.p, qkv.p + base * channels, channels, kept.p, stream);
         k::gdn_step_norm_multi(state.p, h.p, channels, gate.p + base * hv, beta.p + base * hv,
                                z.p + base * value_dim, gamma.p, eps, dummy.p, hk, hv, max_rows,
-                               kept.p, nullptr, max_rows);
+                               kept.p, stream, max_rows);
     }
     Checkpoint checkpoint(int row) const {
+        check(cudaStreamSynchronize(stream));
         const size_t qbytes = k::native_q8_1_bytes(value_dim);
         return {state.read(state.n), conv.read(conv.n), output.read(value_dim, row * value_dim),
                 quant.read(qbytes, row * qbytes)};

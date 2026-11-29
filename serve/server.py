@@ -783,6 +783,7 @@ class StrataEngine:
         self._pair_waiter = None
         self._pair_slots = {}
         self.pair_wait_s = 0.0
+        self.pair_grace_s = 0.0
         self.pair_short_first = (env or {}).get("STRATA_PAIRED_PREFILL_SHORT_FIRST") == "1"
         self.batch_direct_admit = self.batch >= 2 and str((env or {}).get(
             "STRATA_BATCH_DIRECT_ADMIT", os.environ.get("STRATA_BATCH_DIRECT_ADMIT", ""))) == "1"
@@ -794,6 +795,12 @@ class StrataEngine:
             except (TypeError, ValueError):
                 wait_ms = 2000
             self.pair_wait_s = max(0.0, wait_ms) / 1000 if math.isfinite(wait_ms) else 0.0
+            try:
+                grace_ms = float((env or {}).get("STRATA_PAIRED_PREFILL_GRACE_MS", 0))
+            except (TypeError, ValueError):
+                grace_ms = 0.0
+            if math.isfinite(grace_ms):
+                self.pair_grace_s = min(self.pair_wait_s, max(0.0, min(100.0, grace_ms)) / 1000)
             self.info.update(paired_prefill_attempts=0, paired_prefill_batches=0, paired_prefill_tokens=0,
                              paired_prefill_peer_timeouts=0)
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
@@ -1365,6 +1372,15 @@ class StrataEngine:
         deadline = time.monotonic() + self.pair_wait_s
         try:
             with self.slot_cv:
+                if self._pair_http == 1 and self.pair_grace_s:
+                    # Two simultaneous connections can enter their HTTP handlers several milliseconds apart.
+                    self.slot_cv.wait_for(lambda: self._pair_http != 1 or self.waiting or any(self.slot_busy) or
+                                          self.ctl.locked() or cancel.is_set() or self.gen != lane.generation,
+                                          timeout=self.pair_grace_s)
+                    if self.gen != lane.generation:
+                        raise EngineDied("the engine stopped during paired admission")
+                    if lane.timing:
+                        lane.timing.mark("pair_grace_end")
                 if self._pair_http < 2 or self.waiting or any(self.slot_busy) or self.ctl.locked() or cancel.is_set():
                     return None
                 peer = self._pair_waiter

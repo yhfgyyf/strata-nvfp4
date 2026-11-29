@@ -489,6 +489,25 @@ int main() {
             check(equal(a,restored),"A/B/A byte-exact K/V and indexer state");
             uint64_t fingerprint = 0;
             check(conversation_kv_verify(a,f.state,f.g,upto,index,fingerprint,err),"verify restored authoritative and resident bytes without rewriting them");
+            if (fmt==kKvInt8 && mode==2 && upto==5) {
+                const int64_t page = a.page_size;
+                const size_t head_dim = f.g.head_dim;
+                auto changed_cell = [&](int64_t head, int64_t token, bool live_equal) {
+                    const size_t row = ((token / page % f.state.n_slots) * f.g.n_head_kv + head) * page + token % page;
+                    auto* byte = f.state.k_q + row * head_dim;
+                    int8_t saved = 0;
+                    cuda_check(cudaMemcpy(&saved,byte,1,cudaMemcpyDeviceToHost));
+                    const int8_t changed = saved ^ 0x3f;
+                    cuda_check(cudaMemcpy(byte,&changed,1,cudaMemcpyHostToDevice));
+                    check(!conversation_kv_verify(a,f.state,f.g,upto,index,fingerprint,err),"full ring verification detects changed bytes");
+                    check(conversation_kv_verify(a,f.state,f.g,upto,index,fingerprint,err,
+                                                 ResidentKvExtent::committed_tokens)==live_equal,
+                          "live ring verification checks the committed part of every head");
+                    cuda_check(cudaMemcpy(byte,&saved,1,cudaMemcpyHostToDevice));
+                };
+                changed_cell(0,upto,true);
+                changed_cell(f.g.n_head_kv-1,upto-1,false);
+            }
             {
                 // disk save streams the same bytes as a captured image, without the host copy
                 SessionKvSource src;

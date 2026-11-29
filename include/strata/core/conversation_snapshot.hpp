@@ -33,11 +33,12 @@ enum class SlotCopyPart { full, mutable_tail, immutable_prefix };
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
                           int64_t upto, bool include_index, std::string& error,
                           SlotCopyPart part = SlotCopyPart::full);
-// Diagnostic read-back after a synchronized restore. Uses 64 KiB of stack
-// workspace, compares authoritative bytes and resident draft-ring pages, and
-// fingerprints the authoritative payload only. Never changes model state.
+enum class ResidentKvExtent { full_pages, committed_tokens };
+// Fingerprints the complete authoritative image. Restores check the full resident pages.
+// A live verifier can speculatively write the unused tail of the final resident page.
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
-                            int64_t upto, bool include_index, uint64_t& fingerprint, std::string& error);
+                            int64_t upto, bool include_index, uint64_t& fingerprint, std::string& error,
+                            ResidentKvExtent resident_extent = ResidentKvExtent::full_pages);
 // Disk save without a host copy: the layer's authoritative K/V as a streamed source (same bytes and metadata as
 // conversation_kv_save).  Caller synchronizes the device first and keeps the state untouched while it is read.
 bool conversation_kv_source(SessionKvSource& source, const QsaState& state, const ModelGeometry& g,

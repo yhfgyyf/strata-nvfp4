@@ -52,6 +52,7 @@ public:
         constexpr size_t chunk = 1U << 20;
         std::vector<uint8_t> a(chunk), b(chunk);
         bool gdn = true, ple = true, idx = true, src_kv = true, dst_kv = true;
+        bool src_live = true, dst_live = true;
         auto compare = [&](const void* src, const void* dst, size_t bytes, bool& same) {
             for (size_t i = 0; i < bytes; i += chunk) {
                 const size_t n = std::min(chunk,bytes-i);
@@ -74,12 +75,20 @@ public:
             ConversationKv kv;
             uint64_t hash = 0;
             if (!conversation_kv_save(kv,src,g,pos,true,err)) return false;
-            std::string why;
-            if (!conversation_kv_verify(kv,src,g,pos,true,hash,why)) src_kv = false;
-            if (!conversation_kv_verify(kv,dst,g,pos,true,hash,why)) dst_kv = false;
+            auto check_kv = [&](const QsaState& state, bool& pages_equal, bool& committed_equal) {
+                std::string why;
+                if (conversation_kv_verify(kv,state,g,pos,true,hash,why)) return;
+                pages_equal = false;
+                if (!conversation_kv_verify(kv,state,g,pos,true,hash,why,ResidentKvExtent::committed_tokens))
+                    committed_equal = false;
+            };
+            check_kv(src,src_kv,src_live);
+            check_kv(dst,dst_kv,dst_live);
         }
-        std::fprintf(stderr,"strata target_state direction=%s slot=%d pos=%lld gdn=%d ple=%d index=%d source_kv=%d destination_kv=%d\n",
-                     direction,slot,(long long)pos,(int)gdn,(int)ple,(int)idx,(int)src_kv,(int)dst_kv);
+        std::fprintf(stderr,"strata target_state direction=%s slot=%d pos=%lld gdn=%d ple=%d index=%d source_kv=%d destination_kv=%d "
+                            "source_kv_committed=%d destination_kv_committed=%d\n",
+                     direction,slot,(long long)pos,(int)gdn,(int)ple,(int)idx,(int)src_kv,(int)dst_kv,
+                     (int)src_live,(int)dst_live);
         return true;
     }
 private:

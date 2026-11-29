@@ -419,6 +419,32 @@ class ParallelService(unittest.TestCase):
         self.assertGreater(self.engine.info["paired_prefill_tokens"], 300)
         self.assertFalse(any(self.engine.slot_busy))
 
+    def test_pair_grace_matches_a_second_http_handler_and_bounds_the_solo_wait(self):
+        self.start(2, pair="ok")
+        self.engine.PAIR_MIN_PROMPT = 24
+        self.engine.pair_grace_s = 0.1
+        self.engine.pair_wait_s = 3
+        entering = threading.Event()
+        original_wait = self.engine.slot_cv.wait_for
+        observed = []
+
+        def observe(predicate, timeout=None):
+            observed.append(timeout)
+            entering.set()
+            return original_wait(predicate, timeout)
+
+        with mock.patch.object(self.engine.slot_cv, "wait_for", observe), ThreadPoolExecutor(2) as pool:
+            short = pool.submit(self.chat, "one handler first " * 8, 2)
+            self.assertTrue(entering.wait(2))
+            later = pool.submit(self.chat, "a second handler just after " * 12, 2)
+            self.assertNotIn("error", short.result(timeout=3))
+            self.assertNotIn("error", later.result(timeout=3))
+            self.assertNotIn("error", pool.submit(self.chat, "alone again " * 8, 2).result(timeout=1))
+        self.assertTrue(observed)
+        self.assertTrue(all(t == self.engine.pair_grace_s for t in observed))
+        self.assertEqual([line.split()[0] for line in self.log.read_text().splitlines()],
+                         ["BPAIR", "BGENP", "BGENP", "GEN"])
+
     def test_paired_responses_timing_follows_the_first_flushed_delta(self):
         self.start(2, pair="ok")
         self.svc.http_timing = True

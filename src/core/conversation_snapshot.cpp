@@ -320,7 +320,8 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
 }
 
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                            int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
+                            int64_t upto, bool index, uint64_t& fingerprint, std::string& error,
+                            ResidentKvExtent resident_extent) {
     if (!conversation_kv_validate(image, st, g, upto, index, error) || !readable(st,image.cells,error)) return false;
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
@@ -356,12 +357,25 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
         for (size_t i = 0; i < 4; ++i) {
             if (saved[i]->empty()) continue;
             const size_t page_bytes = saved[i]->size() / size_t(end);
-            for (int64_t page = begin; page < end; ++page)
-                if (!saved[i]->visit(size_t(page) * page_bytes, page_bytes,
-                        [&](const uint8_t* p, size_t n, size_t at) {
-                            const size_t offset = size_t(page % st.n_slots) * page_bytes + at - size_t(page) * page_bytes;
-                            return compare(static_cast<const uint8_t*>(resident[i]) + offset, p, n, false);
-                        })) return false;
+            for (int64_t page = begin; page < end; ++page) {
+                const size_t start = size_t(page) * page_bytes;
+                const auto* slot = static_cast<const uint8_t*>(resident[i]) + size_t(page % st.n_slots) * page_bytes;
+                auto verify_span = [&](size_t offset, size_t length) {
+                    return saved[i]->visit(start + offset, length, [&](const uint8_t* data, size_t n, size_t at) {
+                        return compare(slot + (at - start), data, n, false);
+                    });
+                };
+                const int64_t live = std::min<int64_t>(image.page_size, upto - page * image.page_size);
+                if (resident_extent == ResidentKvExtent::full_pages || live == image.page_size) {
+                    if (!verify_span(0, page_bytes)) return false;
+                } else {
+                    // The slots are [page][head][token]. A verifier may have written future rows of each head.
+                    const size_t head_bytes = page_bytes / g.n_head_kv;
+                    const size_t live_bytes = head_bytes / image.page_size * live;
+                    for (int64_t h = 0; h < g.n_head_kv; ++h)
+                        if (!verify_span(h * head_bytes, live_bytes)) return false;
+                }
+            }
         }
     }
     fingerprint = hash;
