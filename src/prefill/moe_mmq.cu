@@ -7,6 +7,9 @@
 #include "common.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
+#if !defined(GGML_USE_HIP) && CUDART_VERSION >= 12000
+#include <cuda_fp8.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -173,6 +176,79 @@ __global__ void __launch_bounds__(128) swiglu_quant_kernel(const float* __restri
     reinterpret_cast<char4*>(yb->qs)[iqs / 4] = c;
     if (iqs % 32 == 0) yb->d4[iqs / 32] = d;
 }
+#if !defined(GGML_USE_HIP) && CUDART_VERSION >= 12000
+__global__ void __launch_bounds__(128) swiglu_quant_e4m3_kernel(const float* __restrict__ gu, block_q8_1_mmq* __restrict__ y,
+                                                                int64_t rows, const int32_t* __restrict__ bounds, int n,
+                                                                const TailPtrs tp, int64_t row0, float* __restrict__ sd) {
+    constexpr int64_t n_ff = 640, ne0 = 1024;
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= ne0) return;
+    const int64_t r = blockIdx.x, ra = row0 + r;
+    int q = 0;
+    while (q + 1 < n && ra >= bounds[q + 1]) ++q;
+    const float* tails = tp.p[0];
+#pragma unroll
+    for (int i = 1; i < kGatherGroupMax; ++i)
+        if (i == q) tails = tp.p[i];
+    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i0 < n_ff) {
+        const float* row = gu + r * 2 * n_ff;
+        const float4 g4 = *reinterpret_cast<const float4*>(row + i0), u4 = *reinterpret_cast<const float4*>(row + n_ff + i0);
+        const float sg = tails[0], su = tails[1];
+        float g, u;
+        g = g4.x * sg; u = u4.x * su; xi.x = g / (1.0f + __expf(-g)) * u;
+        g = g4.y * sg; u = u4.y * su; xi.y = g / (1.0f + __expf(-g)) * u;
+        g = g4.z * sg; u = u4.z * su; xi.z = g / (1.0f + __expf(-g)) * u;
+        g = g4.w * sg; u = u4.w * su; xi.w = g / (1.0f + __expf(-g)) * u;
+    }
+    if (sd != nullptr && i0 == 0) sd[r] = tails[2];
+    float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    const float d = amax * (1.0f / 448.0f);
+    const float d_inv = amax > 0.0f ? (448.0f / amax) : 0.0f;
+    const uint32_t lo = (uint32_t) __nv_cvt_float2_to_fp8x2(make_float2(xi.x * d_inv, xi.y * d_inv), __NV_SATFINITE, __NV_E4M3);
+    const uint32_t hi = (uint32_t) __nv_cvt_float2_to_fp8x2(make_float2(xi.z * d_inv, xi.w * d_inv), __NV_SATFINITE, __NV_E4M3);
+    const int64_t k_block = i0 / QK8_1_MMQ, iqs = i0 % QK8_1_MMQ;
+    block_q8_1_mmq* yb = y + k_block * rows + r;
+    reinterpret_cast<uint32_t*>(yb->qs)[iqs / 4] = lo | (hi << 16);
+    if (iqs % 32 == 0) yb->d4[iqs / 32] = d;
+}
+
+__global__ void __launch_bounds__(128) quantize_mmq_e4m3_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
+                                                                block_q8_1_mmq* __restrict__ y, int64_t cols, int64_t ld,
+                                                                int64_t padded_cols, int64_t rows,
+                                                                const int32_t* __restrict__ slot, int k_used) {
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= padded_cols) return;
+    const int64_t r = blockIdx.x;
+    const int64_t src_r = slot ? r : (ids ? (int64_t) ids[r] : r);
+    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i0 < cols) xi = *reinterpret_cast<const float4*>(x + src_r * ld + i0);
+    float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    const float d = amax * (1.0f / 448.0f);
+    const float d_inv = amax > 0.0f ? (448.0f / amax) : 0.0f;
+    const uint32_t lo = (uint32_t) __nv_cvt_float2_to_fp8x2(make_float2(xi.x * d_inv, xi.y * d_inv), __NV_SATFINITE, __NV_E4M3);
+    const uint32_t hi = (uint32_t) __nv_cvt_float2_to_fp8x2(make_float2(xi.z * d_inv, xi.w * d_inv), __NV_SATFINITE, __NV_E4M3);
+    const uint32_t packed = lo | (hi << 16);
+    const int64_t k_block = i0 / QK8_1_MMQ, iqs = i0 % QK8_1_MMQ;
+    if (slot) {
+        for (int k = 0; k < k_used; ++k) {
+            const int64_t dst_r = slot[r * k_used + k];
+            block_q8_1_mmq* yb = y + k_block * rows + dst_r;
+            reinterpret_cast<uint32_t*>(yb->qs)[iqs / 4] = packed;
+            if (iqs % 32 == 0) yb->d4[iqs / 32] = d;
+        }
+    } else {
+        block_q8_1_mmq* yb = y + k_block * rows + r;
+        reinterpret_cast<uint32_t*>(yb->qs)[iqs / 4] = packed;
+        if (iqs % 32 == 0) yb->d4[iqs / 32] = d;
+    }
+}
+#endif
+
 __global__ void down_row_scales_kernel(float* __restrict__ sd, const int32_t* __restrict__ bounds, int n,
                                        const float* __restrict__ tails, int64_t nrows) {
     const int64_t r = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -212,6 +288,22 @@ unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
 // (w: n pointers, each expert's weights where they lie - null: a.x + z x its stride, as gathered)
 void run_nvfp4_w4a8(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s, const void* const* w = nullptr,
                     int n = 0);
+#if !defined(GGML_USE_HIP) && CUDART_VERSION >= 12000
+void run_nvfp4_w4a8_fp8(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s, const void* const* w = nullptr, int n = 0);
+void run_nvfp4_w4a8_fp8_bf16(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s, const void* const* w = nullptr, int n = 0);
+void run_w4a8_rows_fp8(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s, const void* const* w, int n, const int32_t* yrows);
+inline bool nvfp4_fp8_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PREFILL_NVFP4_FP8");
+        if (!v || v[0] != '1') return false;
+        const auto& info = ggml_cuda_info();
+        return info.device_count > 0 && info.devices[0].cc == GGML_CUDA_CC_ADA_LOVELACE;
+    }();
+    return on;
+}
+#else
+inline bool nvfp4_fp8_on() { return false; }
+#endif
 bool w4a8_rows_supported();
 void run_w4a8_rows(ggml_backend_cuda_context& ctx, const mmq_args& args, cudaStream_t stream,
                    const void* const* weights, int experts, const int32_t* token_rows);
@@ -418,6 +510,17 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     }
 #endif
     (void) yscale;
+#if !defined(GGML_USE_HIP) && CUDART_VERSION >= 12000
+    if (t == GGML_TYPE_NVFP4 && nvfp4_fp8_on()) {
+        const int64_t pcols = pad512(cols);
+        const dim3 grid(scatter ? (unsigned)(rows / k_used) : (unsigned)rows, (unsigned)((pcols / 4 + 127) / 128));
+        quantize_mmq_e4m3_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(
+            x, ids, (block_q8_1_mmq*) xq, cols, ld, pcols, rows, scatter ? slot : nullptr, k_used);
+        ck(cudaGetLastError(), "quantize e4m3");
+        return;
+    }
+#endif
+
     if (scatter) {
         quantize_scatter_mmq_q8_1_cuda(x, slot, xq, (ggml_type) t, cols, ld, pad512(cols), rows / k_used, rows, k_used,
                                        (cudaStream_t) stream);
@@ -456,7 +559,7 @@ void Context::run(const Product& p, void* stream) {
         }
         mmq_args token_args = a;
         token_args.ncols_y = p.y_count;
-        run_w4a8_rows(ctx, token_args, s, p.w_ptrs, p.n, p.y_rows);
+        if (nvfp4_fp8_on()) run_w4a8_rows_fp8(ctx, token_args, s, p.w_ptrs, p.n, p.y_rows); else run_w4a8_rows(ctx, token_args, s, p.w_ptrs, p.n, p.y_rows);
         ck(cudaGetLastError(), "W4A8 gate/up token rows");
         return;
     }
@@ -480,7 +583,7 @@ void Context::run(const Product& p, void* stream) {
         } else {
             mmq_args a8 = a;
             if (x2_mode()) a8.y_scale = nullptr;   // q8_1 rows below kX2MinK, as below
-            run_nvfp4_w4a8(ctx, a8, s, p.w_ptrs, p.n);
+            if (nvfp4_fp8_on()) { if (p.dst_bf16) run_nvfp4_w4a8_fp8_bf16(ctx, a8, s, p.w_ptrs, p.n); else run_nvfp4_w4a8_fp8(ctx, a8, s, p.w_ptrs, p.n); } else run_nvfp4_w4a8(ctx, a8, s, p.w_ptrs, p.n);
         }
 #endif
         ck(cudaGetLastError(), "mul_mat_q");
@@ -518,7 +621,7 @@ void Context::run(const Product& p, void* stream) {
                     run_nvfp4_w4a8(ctx, a8, s);
                 }
             } else if (fp4_activations(t)) run_nvfp4_w4a4(ctx, a, s);
-            else run_nvfp4_w4a8(ctx, a, s);
+            else if (nvfp4_fp8_on()) { if (p.dst_bf16) run_nvfp4_w4a8_fp8_bf16(ctx, a, s); else run_nvfp4_w4a8_fp8(ctx, a, s); } else run_nvfp4_w4a8(ctx, a, s);
             break;
 #endif
         default:
@@ -616,6 +719,12 @@ void swiglu_quant(const float* gu, void* hq, int64_t rows, const int32_t* bounds
     if (n > kGatherGroupMax) { std::fprintf(stderr, "prefill mmq: swiglu_quant over %d experts\n", n); std::exit(1); }
     TailPtrs tp{};
     for (int q = 0; q < n; ++q) tp.p[q] = tails[q];
+    #if !defined(GGML_USE_HIP) && CUDART_VERSION >= 12000
+    if (nvfp4_fp8_on()) {
+        swiglu_quant_e4m3_kernel<<<dim3((unsigned) rows, 2), 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, bounds,
+                                                                                              n, tp, row0, sd);
+    } else
+#endif
     swiglu_quant_kernel<<<dim3((unsigned) rows, 2), 128, 0, (cudaStream_t) stream>>>(gu, (block_q8_1_mmq*) hq, rows, bounds,
                                                                                       n, tp, row0, sd);
     ck(cudaGetLastError(), "swiglu_quant");
@@ -649,7 +758,7 @@ bool swiglu_down_bounded(Context& ctx, const Product& down, const float* gu, voi
         const int32_t first = host_relative[begin], last = host_relative[end];
         if (first < last) {
             slice.total_rows = last - first;
-            slice.dst = down.dst + (int64_t) first * down.ld_dst;
+            slice.dst = down.dst_bf16 ? reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(down.dst) + (int64_t) first * down.ld_dst) : (down.dst + (int64_t) first * down.ld_dst);
             swiglu_quant(gu + (int64_t) first * 1280, hq, slice.total_rows, device_absolute + begin, end - begin,
                          tails + begin, row0 + first, sd + first, stream);
             // Keep the expert count, max_rows and expert index of each tile.

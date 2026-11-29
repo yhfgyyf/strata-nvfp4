@@ -1135,6 +1135,16 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused) {
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
             mmq::q8_bytes((int64_t) (ts * K), 640)};
 }
+bool dm_bf16_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PREFILL_DM_BF16");
+        const char* fp8 = std::getenv("STRATA_PREFILL_NVFP4_FP8");
+        const bool ok = v && v[0] == '1' && fp8 && fp8[0] == '1' && w4a8_layout_supported();
+        if (ok) std::fprintf(stderr, "prefill: BF16 Dm enabled (50%% smaller MoE DOWN scratch & combine bandwidth)\n");
+        return ok;
+    }();
+    return on;
+}
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
     const MmqPlan& mp = mmq_plan();
     const MoeBufs mb = moe_bufs(T, n_expert, fused);
@@ -1145,7 +1155,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
     if (mp.fallback) a.take<uint16_t>(T * (compact_routed_x_layout() ? 1 : K) * N, ok);
     if (mb.gu) a.take<float>(mb.gu, ok);
     if (mp.fallback) a.take<uint16_t>(T * (compact_guh_layout() ? 1 : K) * 640, ok);
-    a.take<float>(T * K * N, ok);
+    if (dm_bf16_enabled() && !fused) a.take<uint16_t>(T * K * N, ok); else a.take<float>(T * K * N, ok);
     if (!mb.reuse_dm) { a.take<float>(T * 640, ok); a.take<float>(T * 640, ok); a.take<uint16_t>(T * 640, ok); }
     a.take<float>(T * N, ok); a.take<float>(T, ok);
     if (mp.any) {
@@ -1407,14 +1417,15 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.Xs = mp.fallback ? c.take<uint16_t>(T * (m.compact_x ? 1 : K) * N, ok) : nullptr;
         m.GU = mb.gu ? c.take<float>(mb.gu, ok) : nullptr;
         m.Hh = mp.fallback ? c.take<uint16_t>(T * (m.compact_guh ? 1 : K) * 640, ok) : nullptr;
-        m.Dm = c.take<float>(T * K * N, ok);
+        const bool bf16_dm = dm_bf16_enabled() && !fz;
+        m.Dm = bf16_dm ? reinterpret_cast<float*>(c.take<uint16_t>(T * K * N, ok)) : c.take<float>(T * K * N, ok);
         // The router and shared expert (immediate or deferred) finish before the first routed
         // GU/DOWN can write Dm on m.cs. The shared DOWN output survives in its own allocation.
         Alloc tmp;
         if (mb.reuse_dm) {
             if (!m.Dm) return false;
             tmp.base = reinterpret_cast<uint8_t*>(m.Dm);
-            tmp.cap = T * K * N * sizeof(float);
+            tmp.cap = T * K * N * (bf16_dm ? sizeof(uint16_t) : sizeof(float));
             m.logits = tmp.take<float>(T * m.g->n_expert, ok);
         }
         Alloc& shared_input = mb.reuse_dm ? tmp : c;
@@ -2037,9 +2048,11 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
     return r;
 }
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
+                 std::string& err, int64_t ldy = 0, int64_t ldx = 0,
+                 void* ext_xq = nullptr, int64_t ext_xq_bytes = 0, bool reuse_xq = false, bool* xq_cached = nullptr) {
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
-    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
+    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx,
+              ext_xq, ext_xq_bytes, reuse_xq, xq_cached);
     return true;
 }
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
@@ -2282,8 +2295,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0, pair, peer, pos0](int64_t c0, int buf, std::string& e) -> bool {
-        const int64_t T = std::min(m.T, n - c0);
+    int64_t chunk_step = m.T;
+    if (!pair && n > m.T) {
+        static const bool balance_chunks = [] {
+            const char* v = std::getenv("STRATA_PREFILL_BALANCE_CHUNKS");
+            return v && v[0] == '1';
+        }();
+        if (balance_chunks) {
+            const int64_t nc = (n + m.T - 1) / m.T;
+            const int64_t last = n - (nc - 1) * m.T;
+            if (last >= stream_all_min_tokens()) {
+                chunk_step = (n + nc - 1) / nc;
+            }
+        }
+    }
+    auto ple_gather = [&m, &ss, tokens, n, prev0, pair, peer, pos0, chunk_step](int64_t c0, int buf, std::string& e) -> bool {
+        const int64_t T = std::min(chunk_step, n - c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         if (peer && raw_ple_upload() && peer->suffix->copy(tokens + c0, pos0 + c0, T, pv, m.ple_raw_host[buf])) {
@@ -2342,9 +2369,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     };
     auto ple_start = [&](int64_t c0, int buf) {
         ple_t0 = Clock::now();
-        ple_next = std::async(std::launch::async, [&, c0, buf, upload = ple_upload] {
+        ple_next = std::async(std::launch::async, [&, c0, buf, chunk_step, upload = ple_upload] {
             strata::aux_cpus::pin_current_thread();
-            const uint64_t generation = (uint64_t) (c0 / m.T) + 1;
+            const uint64_t generation = (uint64_t) (c0 / chunk_step) + 1;
             auto fail = [&](const std::string& message) {
                 ple_next_err = message;
                 ple_fence.failed.store(true, std::memory_order_release);
@@ -2364,7 +2391,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!ple_fence.wait_reusable(generation)) return fail("cancelled");
                 if (generation > 1 && cudaStreamWaitEvent(m.ple_copy, m.ple_consumed, 0) != cudaSuccess)
                     return fail("prefill: PLE consumed event wait failed");
-                const int64_t rows = std::min(m.T, n - c0);
+                const int64_t rows = std::min(chunk_step, n - c0);
                 upload(buf, rows, m.ple_copy);
                 ple_fence.submitted.store(generation, std::memory_order_release);
                 if (ledger) std::fprintf(stderr, "STRATA_LEDGER {\"kind\":\"ple_submit\",\"request\":%llu,\"loan\":%llu,"
@@ -2382,10 +2409,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         });
     };
 
-    for (int64_t c0 = 0; c0 < n; c0 += m.T) {
+    for (int64_t c0 = 0; c0 < n; c0 += chunk_step) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         if (std::getenv("STRATA_TRACE")) { std::fprintf(stderr, "strata trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
-        const int64_t T = std::min(m.T, n - c0), p0 = pos0 + c0;
+        const int64_t T = std::min(chunk_step, n - c0), p0 = pos0 + c0;
         // A single request's ordinary chunks have one causal span. A paired call packs
         // exactly two spans into one chunk, with each slot's own position and histories.
         const PromptSpan single{&ss, tokens + c0, T, p0};
@@ -2524,13 +2551,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (ready != cudaSuccess) { err = "prefill: PLE ready event wait failed"; return false; }
                 } else ple_upload(ple_buf, T, m.cs);
             } catch (const std::exception& e) { err = e.what(); return false; }
-            if (c0 + m.T < n) {
+            if (c0 + chunk_step < n) {
                 // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
                 if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                ple_start(c0 + m.T, ple_buf ^ 1);
+                ple_start(c0 + chunk_step, ple_buf ^ 1);
             }
             ple_buf ^= 1;
             stats_.ms_ple += ms_since(tp);
@@ -2665,7 +2692,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             limit = std::min(limit, seq.size());
             while (issued < limit) {
                 const StreamEntry& en = seq[issued];
-                if (ple_early && en.l > LB && ple_fence.pending((uint64_t) (c0 / m.T) + 1)) return;
+                if (ple_early && en.l > LB && ple_fence.pending((uint64_t) (c0 / chunk_step) + 1)) return;
                 const int sl = (int) (issued % (size_t) m.ring);
                 const auto th = Clock::now();
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
@@ -2715,7 +2742,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     const StreamEntry& en = seq[idx];
                     // Keep the current layer progressing; do not flood future-layer DMA ahead of critical PLE.
-                    while (ple_early && en.l > LB && ple_fence.pending((uint64_t) (c0 / m.T) + 1)) {
+                    while (ple_early && en.l > LB && ple_fence.pending((uint64_t) (c0 / chunk_step) + 1)) {
                         if (a_stop.load(std::memory_order_acquire)) return;
                         std::this_thread::yield();
                     }
@@ -2855,7 +2882,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (l == 1 && ple_early) {
                 const cudaError_t consumed = cudaEventRecord(m.ple_consumed, m.cs);
                 if (consumed != cudaSuccess) { err = "prefill: PLE consumed event record failed"; return false; }
-                ple_fence.consumed((uint64_t) (c0 / m.T) + 1);
+                ple_fence.consumed((uint64_t) (c0 / chunk_step) + 1);
             }
             if (l == 1 && look && look->after_ple) {
                 auto launch = std::move(look->after_ple);
@@ -2941,6 +2968,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     hcd = true;
                 }
+                if (!hcd && !hdown && ldx == D && !m.xn16_lo &&
+                    wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
+                    wi->kind == core::WeightKind::Bf16InF32 && wi->data && wi->ne0 == D && wi->ne1 == HC && HC == 4) {
+                    hcd = m.gemm.bf16_with_inject(m.xn16, (const uint16_t*) wd->data, (const uint16_t*) wi->data,
+                                                  m.lo, m.inj, T, LR, D, m.gated, m.gated ? m.T * D * 4 : 0);
+                }
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 bool upmixed = false;
@@ -2956,7 +2989,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         std::vector<float> ref((size_t) T * N), got((size_t) T * N);
                         cudaMemcpyAsync(ref.data(), m.mixed, ref.size() * 4, cudaMemcpyDeviceToHost, m.cs);
                         upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
-                                           m.mixed, m.mixed_bf, m.mixed_h, T, m.cs, m.mixed_bf_lo);
+                                           m.mixed, m.mixed_bf, m.mixed_h, T, m.cs, m.mixed_bf_lo, m.lo);
                         cudaMemcpyAsync(got.data(), m.mixed, got.size() * 4, cudaMemcpyDeviceToHost, m.cs);
                         cudaStreamSynchronize(m.cs);
                         double e2 = 0, r2 = 0, emax = 0;
@@ -2969,7 +3002,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                      std::sqrt(e2 / std::max(r2, 1e-30)), emax, upmixed ? "upmix" : "upmix refused");
                     } else {
                         upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
-                                           mixed, m.mixed_bf, m.mixed_h, T, m.cs, m.mixed_bf_lo);
+                                           mixed, m.mixed_bf, m.mixed_h, T, m.cs, m.mixed_bf_lo, m.lo);
                     }
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo)) return false;
@@ -2991,8 +3024,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wsa = need(v, "ssm_a", err);
                     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
                     pt.mark(kPfGdn, cs);
-                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                    bool gdn_xq = false;
+                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.hbuf, m.T * C * 4, false, &gdn_xq)) return false;
+                    if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.hbuf, m.T * C * 4, gdn_xq)) return false;
                     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
@@ -3031,9 +3065,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                               *wikn = need(v, "indexer.k_norm.weight", err);
                         if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                         pt.mark(kPfQsa, cs);
-                        if (!native_proj(m.gemm, wk, m.mixed_h + off * N, m.Kc, T, v.name("attn_k.weight"), err)) return false;
-                        if (!native_proj(m.gemm, wv, m.mixed_h + off * N, m.Vc, T, v.name("attn_v.weight"), err)) return false;
-                        if (!native_proj(m.gemm, wq, m.mixed_h + off * N, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                        bool qsa_xq = false;
+                        if (!native_proj(m.gemm, wk, m.mixed_h + off * N, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.attn, m.T * ZV * 4, false, &qsa_xq)) return false;
+                        if (!native_proj(m.gemm, wv, m.mixed_h + off * N, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.attn, m.T * ZV * 4, qsa_xq)) return false;
+                        if (!native_proj(m.gemm, wq, m.mixed_h + off * N, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.attn, m.T * ZV * 4, qsa_xq)) return false;
                         if (!bf16_proj(m.gemm, wik, m.mixed_bf + off * N, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, mixed_lo)) return false;
                         if (!bf16_proj(m.gemm, wiq, m.mixed_bf + off * N, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, mixed_lo)) return false;
                         rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
@@ -3277,8 +3312,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
                     // the shared expert and its scalar gate
                     auto shared_expert = [&]() -> bool {
-                        if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
-                        if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                        bool sh_xq = false;
+                        if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err, 0, 0, m.shared, m.T * N * 4, false, &sh_xq)) return false;
+                        if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err, 0, 0, m.shared, m.T * N * 4, sh_xq)) return false;
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
@@ -4132,12 +4168,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
                                 gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 1280;
                                 if (!gu.dst) {
-                                    int64_t offset = 0;
-                                    if (!sq || !mmq::down_scratch_offset(r0, nr, T * K, gu.ld_dst, N, offset)) {
-                                        err = "prefill: compact W4A8 group exceeds its DOWN rows";
-                                        return false;
+                                    const bool bf16_dm = dm_bf16_enabled() && !fused_l && !m.pp && !rows_cpu;
+                                    if (bf16_dm) {
+                                        if (!sq) { err = "prefill: BF16 Dm requires fused SwiGLU"; return false; }
+                                        gu.dst = m.Dm; // 1280*4B == 2560*2B == 5120B/row exact!
+                                    } else {
+                                        int64_t offset = 0;
+                                        if (!sq || !mmq::down_scratch_offset(r0, nr, T * K, gu.ld_dst, N, offset)) {
+                                            err = "prefill: compact W4A8 group exceeds its DOWN rows";
+                                            return false;
+                                        }
+                                        gu.dst = m.Dm + offset;
                                     }
-                                    gu.dst = m.Dm + offset;
                                     static const bool reported = [T] {
                                         std::fprintf(stderr, "prefill: grouped W4A8 uses DOWN scratch for GU and fused "
                                                      "SwiGLU (T=%lld)\n", (long long) T);
@@ -4164,7 +4206,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 mmq::Product dn;
                                 dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = 640; dn.expert_bytes = mmq_db;
                                 dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
-                                dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
+                                const bool bf16_dm_dn = dm_bf16_enabled() && !fused_l && !m.pp && !rows_cpu;
+                                dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr;
+                                dn.dst = bf16_dm_dn ? reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(m.Dm) + r0 * N) : (m.Dm + r0 * N);
+                                dn.dst_bf16 = bf16_dm_dn;
                                 dn.ld_dst = N;
                                 dn.y_scale = mmq::fp4_activations(mmq_dt) ? m.Hscale : nullptr;
                                 dn.w_ptrs = in_place ? d_at : nullptr;
@@ -4355,11 +4400,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const core::LayerView vn(*m.wt, l + 1);
                         const core::WeightRef* wnn_c = need(vn, "hc_attn_norm.weight", err);
                         if (!wnn_c) return false;
-                        moe_wrote = moe_combine_write_norm_rs(m.Dm, m.slot_dev, m.w, m.shared, m.sg, row_sd_l, m.R, m.inj,
-                                                              HC, (const float*) wnn_c->data, EPS, m.grs, m.xn16, T, m.cs,
-                                                              m.xn16_lo, ldx);
+                        const bool bf16_dm_c = dm_bf16_enabled() && !fused_l && !m.pp && !rows_cpu;
+                        moe_wrote = bf16_dm_c
+                            ? moe_combine_write_norm_rs_bf16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, row_sd_l, m.R, m.inj,
+                                                             HC, (const float*) wnn_c->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx)
+                            : moe_combine_write_norm_rs(m.Dm, m.slot_dev, m.w, m.shared, m.sg, row_sd_l, m.R, m.inj,
+                                                        HC, (const float*) wnn_c->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx);
                     }
-                    if (!moe_wrote) moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, row_sd_l);
+                    if (!moe_wrote) {
+                        const bool bf16_dm_c = dm_bf16_enabled() && !fused_l && !m.pp && !rows_cpu;
+                        if (bf16_dm_c) moe_combine_bf16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, row_sd_l);
+                        else moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, row_sd_l);
+                    }
                     // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
                     if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {
                         cudaStreamSynchronize(m.cs);

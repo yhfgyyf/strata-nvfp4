@@ -167,7 +167,7 @@ template <typename F>
 void dispatch(int width, F run) {
     auto select_width = [&]<bool Vnni>() {
         switch (width) {
-            case 1: run.template operator()<1, false>(); break;
+            case 1: run.template operator()<1, Vnni>(); break;
             case 2: run.template operator()<2, Vnni>(); break;
             case 3: run.template operator()<3, Vnni>(); break;
             case 4: run.template operator()<4, Vnni>(); break;
@@ -177,7 +177,7 @@ void dispatch(int width, F run) {
             default: run.template operator()<8, Vnni>(); break;
         }
     };
-    if (width > 1 && use_avx_vnni()) select_width.template operator()<true>();
+    if (use_avx_vnni()) select_width.template operator()<true>();
     else select_width.template operator()<false>();
 }
 

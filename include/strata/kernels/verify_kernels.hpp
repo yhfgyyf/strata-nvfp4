@@ -18,7 +18,7 @@
 
 namespace strata::kernels {
 
-inline constexpr int kVerifyMaxT = 8;
+inline constexpr int kVerifyMaxT = 16;
 
 // Device-to-device copies of independent small state. Descriptors are copied into
 // the launch; source/destination allocations must remain alive through replay.

@@ -1,5 +1,6 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
@@ -748,12 +749,56 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     }
 #endif
 #endif
+#if !defined(__HIPCC__) && CUDART_VERSION >= 12000
+    static const bool bf16_fp8 = [] {
+        const char* v = std::getenv("STRATA_PREFILL_BF16_FP8");
+        return v && v[0] == '1';
+    }();
+    if (bf16_fp8 && T >= 512 && beta == 0.0f && ldx == 0 && q8_fp8::bf16_projection(N, K) &&
+        ldy >= N && ldy % 4 == 0 && current_cc() == 89) {
+        if (!fp8_lt_) {
+            cublasLtHandle_t lt = nullptr;
+            ck(cublasLtCreate(&lt), "cublasLtCreate BF16 FP8");
+            fp8_lt_ = lt;
+        }
+        const auto status = q8_fp8::run_bf16(static_cast<cublasLtHandle_t>(fp8_lt_), X, W, Y, T, N, K, ldy,
+                                             scratch_, scratch_elems_ * 2, workspace_, workspace_bytes_,
+                                             static_cast<cudaStream_t>(stream_));
+        if (status == CUBLAS_STATUS_SUCCESS) return;
+    }
+#endif
     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                     CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) (ldx ? ldx : K), &beta, Y, CUDA_R_32F, (int) ldy,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
        "cublasGemmEx");
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
+}
+
+bool Gemm::bf16_with_inject(const uint16_t* X, const uint16_t* W, const uint16_t* W_inj, float* Y, float* Y_inj,
+                            int64_t T, int64_t N, int64_t K, void* ext_xq, int64_t ext_xq_bytes) {
+#if !defined(__HIPCC__) && CUDART_VERSION >= 12000
+    static const bool bf16_fp8 = [] {
+        const char* v = std::getenv("STRATA_PREFILL_BF16_FP8");
+        return v && v[0] == '1';
+    }();
+    if (bf16_fp8 && T >= 512 && q8_fp8::bf16_projection(N, K) && (K % 8 == 0) && current_cc() == 89) {
+        if (!fp8_lt_) {
+            cublasLtHandle_t lt = nullptr;
+            ck(cublasLtCreate(&lt), "cublasLtCreate BF16 FP8");
+            fp8_lt_ = lt;
+        }
+        const auto status = q8_fp8::run_bf16_with_inject(
+            static_cast<cublasLtHandle_t>(fp8_lt_), X, W, W_inj, Y, Y_inj, T, N, K,
+            scratch_, scratch_elems_ * 2, workspace_, workspace_bytes_, static_cast<cudaStream_t>(stream_),
+            ext_xq, ext_xq_bytes);
+        if (status == CUBLAS_STATUS_SUCCESS) return true;
+    }
+#else
+    (void) X; (void) W; (void) W_inj; (void) Y; (void) Y_inj; (void) T; (void) N; (void) K;
+    (void) ext_xq; (void) ext_xq_bytes;
+#endif
+    return false;
 }
 
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
@@ -780,6 +825,24 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
                       beta, stream_)) {
         STRATA_ABSORB_HIPBLAS_STICKY("hipBLASLt f16");
         return;
+    }
+#endif
+#if !defined(__HIPCC__) && CUDART_VERSION >= 12000
+    static const bool f16_fp8 = [] {
+        const char* v = std::getenv("STRATA_PREFILL_BF16_FP8");
+        return v && v[0] == '1';
+    }();
+    if (f16_fp8 && T >= 512 && beta == 0.0f && q8_fp8::bf16_projection(N, K) &&
+        ldy >= N && ldy % 4 == 0 && current_cc() == 89 && W != scratch_) {
+        if (!fp8_lt_) {
+            cublasLtHandle_t lt = nullptr;
+            ck(cublasLtCreate(&lt), "cublasLtCreate F16 FP8");
+            fp8_lt_ = lt;
+        }
+        const auto status = q8_fp8::run_f16(static_cast<cublasLtHandle_t>(fp8_lt_), X, W, Y, T, N, K, ldy,
+                                            scratch_, scratch_elems_ * 2, workspace_, workspace_bytes_,
+                                            static_cast<cudaStream_t>(stream_));
+        if (status == CUBLAS_STATUS_SUCCESS) return;
     }
 #endif
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
@@ -880,8 +943,11 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 }
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                  int64_t ldy, float beta, int64_t ldx) {
+                  int64_t ldy, float beta, int64_t ldx,
+                  void* ext_xq, int64_t ext_xq_bytes, bool reuse_xq, bool* xq_cached) {
+    if (xq_cached) *xq_cached = false;
 #if !defined(__HIPCC__) && CUDART_VERSION >= 12000
+    const bool is_k32 = (ggml_type == 8) && strata::kernels::native_q8_0_k32_is_registered(W_blocks);
     static const bool fp8 = [] {
         const char* value = std::getenv("STRATA_PREFILL_Q8_FP8");
         return value && std::strcmp(value, "1") == 0;
@@ -895,7 +961,8 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
         const auto status = q8_fp8::run(static_cast<cublasLtHandle_t>(fp8_lt_), X, W_blocks, Y, T, N, K,
                                         ldy > 0 ? ldy : N, scratch_, scratch_elems_ * 2,
-                                        workspace_, workspace_bytes_, static_cast<cudaStream_t>(stream_));
+                                        workspace_, workspace_bytes_, static_cast<cudaStream_t>(stream_),
+                                        ext_xq, ext_xq_bytes, reuse_xq, is_k32, xq_cached);
         if (status == CUBLAS_STATUS_SUCCESS) {
             static std::atomic<bool> reported{false};
             if (!reported.exchange(true)) std::fprintf(stderr,
@@ -946,6 +1013,24 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
+#endif
+#if !defined(__HIPCC__) && CUDART_VERSION >= 12000
+    if (is_k32) {
+        const int64_t rows = (scratch_elems_ / K) & ~int64_t(15);
+        if (N * K > scratch_elems_) {
+            if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
+            if (ldy <= 0) ldy = N;
+            for (int64_t r0 = 0; r0 < N; r0 += rows) {
+                const int64_t n = (N - r0 < rows) ? N - r0 : rows;
+                q8_fp8::dequant_k32_to_f16(W_blocks, r0, n, K, scratch_, static_cast<cudaStream_t>(stream_));
+                f16(X, scratch_, Y + r0, T, n, K, ldy, beta);
+            }
+            return;
+        }
+        q8_fp8::dequant_k32_to_f16(W_blocks, 0, N, K, scratch_, static_cast<cudaStream_t>(stream_));
+        f16(X, scratch_, Y, T, N, K, ldy, beta);
+        return;
+    }
 #endif
     if (N * K > scratch_elems_) {
         // Too large for the scratch at once: in row slices.

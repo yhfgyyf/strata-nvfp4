@@ -80,6 +80,7 @@ struct Product {
     /// as the rows a scattering quantize writes, without writing each token k_used times.
     const int32_t* y_rows = nullptr;
     int64_t y_count = 0;
+    bool dst_bf16 = false;
 };
 /// A Product of this type can take w_ptrs (read its experts in place): Q8_0, NVFP4 in w4a4x2 or w4a8.
 bool direct_ok(int ggml_type);

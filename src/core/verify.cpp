@@ -739,7 +739,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     // S26 STRATA_LFUSE=1: where the shared expert's gate / scale fusions apply (the paths they replace are the ones taken)
     auto lfuse_on = [&](int n) {
-        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= 8 &&
+        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= strata::kernels::kVerifyMaxT &&
                shared_expert_native_bf16_enabled();
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
@@ -1426,7 +1426,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             else {
                 const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
                 static const bool compact = [] { const char* v = std::getenv("STRATA_COMPACT_HANDOFF"); return v && v[0] == '1'; }();
-                if (compact && n <= 8 && n != 2)
+                if (compact && n <= strata::kernels::kVerifyMaxT && n != 2)
                     doorbell_publish_compact(xm, ids_ + tb * K, layer_res, (int) g.n_expert, n, (int) N, (int) K,
                                              m_x_ + tb * N, m_ids_ + tb * K, m_seq_,
                                              (uint32_t) ((l - lb_) * G + grp + 1), cs);
@@ -2830,7 +2830,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
 
 bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
                          std::string& err) {
-    int rows[8] = {};
+    int rows[strata::kernels::kVerifyMaxT] = {};
     for (int t = 0; t < S && t < 8; ++t) rows[t] = t;
     return run_slot_rows(rows, S, tokens, pos, pool, user, out, err);
 }
@@ -3064,7 +3064,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
-    int rows[8] = {};
+    int rows[strata::kernels::kVerifyMaxT] = {};
     for (int t = 0; t < S && t < 8; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;

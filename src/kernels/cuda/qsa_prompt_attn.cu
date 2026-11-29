@@ -1086,6 +1086,12 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(
     prompt_attn_i8v3_body<false>(q, p, ids, steps, heads, page_size, scale_log2, attn, cap);
 }
 
+__global__ void __launch_bounds__(THREADS, 4) prompt_attn_i8v3_banks_tp_kernel(
+    const float* q, QsaAttnPools p, const int32_t* ids, const int32_t* steps,
+    int heads, int page_size, float scale_log2, float* attn, int cap) {
+    prompt_attn_i8v3_body<true, false, true, true>(q, p, ids, steps, heads, page_size, scale_log2, attn, cap);
+}
+
 __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_banks_kernel(
     const float* q, QsaAttnPools p, const int32_t* ids, const int32_t* steps,
     int heads, int page_size, float scale_log2, float* attn, int cap) {
@@ -1118,9 +1124,10 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
         if constexpr (OnlyValues) return prompt_attn_i8v3_two_value_parts_kernel;
 #endif
         if constexpr (IdentityBlocks) return prompt_attn_i8v3_identity_kernel<IdentityBlocks, TwoParts>;
+        else if constexpr (TwoParts) return prompt_attn_i8v3_banks_tp_kernel;
         else return Swizzled ? prompt_attn_i8v3_banks_kernel : prompt_attn_i8v3_kernel;
     }();
-    const int bytes = (int) sizeof(Smem3<Swizzled, IdentityBlocks == 4>);
+    const int bytes = (int) sizeof(Smem3<Swizzled, IdentityBlocks == 4 || TwoParts>);
 #ifdef STRATA_QSA_I8V3_PROBE
     g_probe_i8v3 = OnlyValues ? 17 : IdentityBlocks ? (TwoParts ? 16 : IdentityBlocks) : (Swizzled ? 0 : -1);
 #endif
@@ -2010,15 +2017,17 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                     s.page_size == 4 && s.n_head_kv == 2) {
                     if (g_pa_i8v3_identity < 0) {
                         const char* v = std::getenv("STRATA_PROMPT_ATTN_I8V3_IDENTITY");
-                        g_pa_i8v3_identity = v && !std::strcmp(v, "3") ? 3 : v && !std::strcmp(v, "4") ? 4 : 0;
+                        g_pa_i8v3_identity = v && !std::strcmp(v, "3") ? 3 : v && !std::strcmp(v, "4") ? 4 : v && !std::strcmp(v, "16") ? 16 : 0;
                     }
                     if (g_pa_i8v3_identity == 3) return launch_i8v3<true, 3>(q, pools, ids, steps, cap, s, attn, n_q, st);
                     if (g_pa_i8v3_identity == 4) return launch_i8v3<true, 4>(q, pools, ids, steps, cap, s, attn, n_q, st);
-#ifdef STRATA_QSA_I8V3_PROBE
                     if (g_pa_i8v3_identity == 16) return launch_i8v3<true, 4, true>(q, pools, ids, steps, cap, s, attn, n_q, st);
+#ifdef STRATA_QSA_I8V3_PROBE
                     if (g_pa_i8v3_identity == 17) return launch_i8v3<true, 4, false, true>(q, pools, ids, steps, cap, s, attn, n_q, st);
 #endif
                 }
+                static const bool tp_on = [] { const char* v = std::getenv("STRATA_PROMPT_ATTN_TWOPARTS"); return v && v[0] == '1'; }();
+                if (tp_on) return launch_i8v3<true, 0, true>(q, pools, ids, steps, cap, s, attn, n_q, st);
                 return launch_i8v3<true>(q, pools, ids, steps, cap, s, attn, n_q, st);
             }
             return launch_i8v3<false>(q, pools, ids, steps, cap, s, attn, n_q, st);

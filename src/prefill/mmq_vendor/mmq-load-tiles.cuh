@@ -1737,6 +1737,39 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int kqs = 16 * kbx;
         const int ksc = 4 * kbx;
 
+#if defined(STRATA_MMQ_NVFP4_FP8) && defined(TURING_MMA_AVAILABLE) && !defined(GGML_USE_HIP)
+        // Fast hardware PRMT FP8 LUT: builds 8-magnitude E4M3 table once per sub-block (4 CVTs instead of 16,
+        // 0 I2F), then maps 4 nibbles at a time via single-cycle __byte_perm + IEEE FP8 sign-bit OR.
+        const float d0 = in ? ggml_cuda_ue4m3_to_fp32(bxi->d[0]) : 0.0f;
+        const float d1 = in ? ggml_cuda_ue4m3_to_fp32(bxi->d[1]) : 0.0f;
+        const float d2 = in ? ggml_cuda_ue4m3_to_fp32(bxi->d[2]) : 0.0f;
+        const float d3 = in ? ggml_cuda_ue4m3_to_fp32(bxi->d[3]) : 0.0f;
+        const float dmax = fmaxf(fmaxf(d0, d1), fmaxf(d2, d3));
+        const float inv_dmax = dmax > 0.0f ? (32.0f / dmax) : 0.0f;
+        const float rs[4] = { d0 * inv_dmax, d1 * inv_dmax, d2 * inv_dmax, d3 * inv_dmax };
+        auto map4_fp8 = [](uint32_t nib4, uint32_t lut0, uint32_t lut1) -> int {
+            const uint32_t m = nib4 & 0x07070707u;
+            const uint32_t s = (nib4 & 0x08080808u) << 4;
+            const uint32_t sel = (m & 0x7u) | ((m >> 4) & 0x70u) | ((m >> 8) & 0x700u) | ((m >> 12) & 0x7000u);
+            return (int)(__byte_perm(lut0, lut1, sel) | s);
+        };
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const float r = rs[sub];
+            const float r2 = r + r, r3 = r2 + r, r4 = r2 + r2, r6 = r3 + r3, r8 = r4 + r4, r12 = r6 + r6;
+            const uint32_t lut0 = (uint32_t) __nv_cvt_float2_to_fp8x2(make_float2(0.0f, r), __NV_SATFINITE, __NV_E4M3) |
+                                 ((uint32_t) __nv_cvt_float2_to_fp8x2(make_float2(r2, r3), __NV_SATFINITE, __NV_E4M3) << 16);
+            const uint32_t lut1 = (uint32_t) __nv_cvt_float2_to_fp8x2(make_float2(r4, r6), __NV_SATFINITE, __NV_E4M3) |
+                                 ((uint32_t) __nv_cvt_float2_to_fp8x2(make_float2(r8, r12), __NV_SATFINITE, __NV_E4M3) << 16);
+            const uint32_t w0 = src_qs[2 * sub + 0];
+            const uint32_t w1 = src_qs[2 * sub + 1];
+            x_qs[i*sram_stride + kqs + 4 * sub + 0] = map4_fp8(w0, lut0, lut1);
+            x_qs[i*sram_stride + kqs + 4 * sub + 1] = map4_fp8(w1, lut0, lut1);
+            x_qs[i*sram_stride + kqs + 4 * sub + 2] = map4_fp8(w0 >> 4, lut0, lut1);
+            x_qs[i*sram_stride + kqs + 4 * sub + 3] = map4_fp8(w1 >> 4, lut0, lut1);
+        }
+        x_df[i*sram_stride + ksc + 0] = dmax * (1.0f / 32.0f);
+#else
 #pragma unroll
         for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
             int2 q0 = get_int_from_table_16(src_qs[2 * sub + 0], kvalues_mxfp4);
@@ -1761,6 +1794,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             x_df[i * (2 * MMQ_TILE_NE_K * 2 / QI_NVFP4) + i / (QK_NVFP4_SUB / QI_NVFP4) + ksc + sub] = ggml_cuda_ue4m3_to_fp32(bxi->d[sub]);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         }
+#endif // STRATA_MMQ_NVFP4_FP8
     }
 }
 

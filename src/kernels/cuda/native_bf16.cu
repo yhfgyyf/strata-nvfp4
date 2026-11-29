@@ -269,9 +269,18 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
                                    int64_t ldy_aux, void* stream) {
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
     // exactly the conditions under which both calls would take the rows / multi kernels at the same block size
-    if (!rows || n_out < 64 || n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
+    if (!rows || n_out < 64 || n_tok < 2 || n_tok > 16 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         return false;
+    if (n_tok > 8) {
+        if (!bf16_gemv_fp32_mmvf_multi_aux(x, ldx, w, y, ldy, n_in, n_out, 8, w_aux, y_aux, ldy_aux, stream)) return false;
+        const int rem = n_tok - 8;
+        if (rem >= 2)
+            return bf16_gemv_fp32_mmvf_multi_aux(x + 8 * ldx, ldx, w, y + 8 * ldy, ldy, n_in, n_out, rem, w_aux, y_aux + 8 * ldy_aux, ldy_aux, stream);
+        bf16_gemv_fp32_mmvf_multi(x + 8 * ldx, ldx, w, y + 8 * ldy, ldy, n_in, n_out, 1, stream);
+        bf16_gemv_fp32_mmvf_multi(x + 8 * ldx, ldx, w_aux, y_aux + 8 * ldy_aux, ldy_aux, n_in, 1, 1, stream);
+        return true;
+    }
     const cudaStream_t st = (cudaStream_t) stream;
     const int ni = (int) n_in, no = (int) n_out;
     switch (mmvf_block_size(n_in)) {
@@ -293,9 +302,14 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
-    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
+    if (n_tok < 1 || n_tok > 16 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..16 rows, even n_in/ldx, aligned pointers");
+    if (n_tok > 8) {
+        bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, 8, stream);
+        bf16_gemv_fp32_mmvf_multi(x + 8 * ldx, ldx, w, y + 8 * ldy, ldy, n_in, n_out, n_tok - 8, stream);
+        return;
+    }
     const cudaStream_t st = (cudaStream_t) stream;
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
     if (rows && n_out >= 64) {
