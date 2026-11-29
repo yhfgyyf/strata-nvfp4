@@ -535,6 +535,38 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
     }
 }
 
+
+#ifdef STRATA_MMQ_DST_BF16
+template<ggml_type type, int J, bool fallback>
+static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma_bf16(
+            const float * __restrict__ sum, const int * __restrict__ ids_dst, float * __restrict__ dst_raw,
+            const float * __restrict__ y_scale, const int stride, const int i_max, const int j_max) {
+    typedef tile<16, 8, int> tile_C;
+    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
+    constexpr int ntx           = rows_per_warp/tile_C::I;
+    const int i0 = (threadIdx.y / ntx) * (ntx*tile_C::I);
+    const bool y_scale_used = y_scale != nullptr;
+    __nv_bfloat16 * __restrict__ dst = reinterpret_cast<__nv_bfloat16 *>(dst_raw);
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int j = j0 + (threadIdx.y % ntx) * tile_C::J + tile_C::get_j(l);
+                if (j > j_max) continue;
+                const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                if (fallback && i > i_max) continue;
+                const float val = y_scale_used
+                    ? (y_scale[j] * sum[(j0/tile_C::J + n)*tile_C::ne + l])
+                    : sum[(j0/tile_C::J + n)*tile_C::ne + l];
+                dst[ids_dst[j]*stride + i] = __float2bfloat16_rn(val);
+            }
+        }
+    }
+}
+#endif
+
 // -------------------------------------------------------------------------------------------------------------------------------------
 
 // TODO remove this struct and use ggml_cuda_mmq_sram_layout instead.
@@ -1082,7 +1114,11 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     if (fixup) {
         write_back(sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J);
     } else {
+#ifdef STRATA_MMQ_DST_BF16
+        ggml_cuda_mmq_write_back_mma_bf16<type, J, fallback>(sum, ids_dst, dst, y_scale, stride_col_dst, tile_x_max_i, tile_y_max_j);
+#else
         write_back(sum, ids_dst, dst, y_scale, stride_col_dst, tile_x_max_i, tile_y_max_j);
+#endif
     }
 }
 
@@ -1317,8 +1353,13 @@ static __global__ void mul_mat_q(
         const int offset_x = STRATA_XP_CH(fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x) + it*I*stride_row_x;
 
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
+#ifdef STRATA_MMQ_DST_BF16
+        float * dst_tile_p = reinterpret_cast<float *>(reinterpret_cast<__nv_bfloat16 *>(dst) + offset_dst);
+#else
+        float * dst_tile_p = dst + offset_dst;
+#endif
         mul_mat_q_process_tile<type, J, fallback, fixup>
-            (STRATA_XP_X(zt), offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+            (STRATA_XP_X(zt), offset_x, y + offset_y, ids_dst_shared, dst_tile_p, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, STRATA_Y2_OFF STRATA_YR_ARG);
 
@@ -1403,8 +1444,13 @@ static __global__ void mul_mat_q(
     const int offset_x = STRATA_XP_CH(fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x) + it*I*stride_row_x;
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
+#ifdef STRATA_MMQ_DST_BF16
+    float * dst_fix_p = reinterpret_cast<float *>(reinterpret_cast<__nv_bfloat16 *>(dst) + offset_dst);
+#else
+    float * dst_fix_p = dst + offset_dst;
+#endif
     mul_mat_q_process_tile<type, J, fallback, fixup>
-        (STRATA_XP_X(zt), offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+        (STRATA_XP_X(zt), offset_x, y + offset_y, ids_dst_shared, dst_fix_p, tmp_fixup, y_scale_tile,
          stride_row_x, ncols_y, stride_col_dst,
          tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, STRATA_Y2_OFF STRATA_YR_ARG);
 }
@@ -1495,23 +1541,28 @@ static __global__ void mul_mat_q_stream_k_fixup(
 
     if (!ids_dst) {
         const int offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst + it*I;
-        dst += offset_dst;
-
         const int i_max = nrows_x   - it*I - 1;
         const int j_max = ncols_dst - jt*J - 1;
         if (fallback && i > i_max) {
             return;
         }
-
+#ifdef STRATA_MMQ_DST_BF16
+        __nv_bfloat16 * dst_bf = reinterpret_cast<__nv_bfloat16 *>(dst) + offset_dst;
+#else
+        dst += offset_dst;
+#endif
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
-
             if (j > j_max) {
                 return;
             }
-
+#ifdef STRATA_MMQ_DST_BF16
+            const int idx = j*stride_col_dst + i;
+            dst_bf[idx] = __float2bfloat16_rn(__bfloat162float(dst_bf[idx]) + sum[j0/nwarps]);
+#else
             dst[j*stride_col_dst + i] += sum[j0/nwarps];
+#endif
         }
         return;
     }
@@ -1527,23 +1578,28 @@ static __global__ void mul_mat_q_stream_k_fixup(
     __syncthreads();
 
     const int offset_dst = it*I;
-    dst += offset_dst;
-
     const int i_max = nrows_x  - it*I - 1;
     const int j_max = col_diff - jt*J - 1;
     if (fallback && i > i_max) {
         return;
     }
-
+#ifdef STRATA_MMQ_DST_BF16
+    __nv_bfloat16 * dst_bf = reinterpret_cast<__nv_bfloat16 *>(dst) + offset_dst;
+#else
+    dst += offset_dst;
+#endif
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += nwarps) {
         const int j = j0 + threadIdx.y;
-
         if (j > j_max) {
             return;
         }
-
+#ifdef STRATA_MMQ_DST_BF16
+        const int idx = ids_dst_shared[j]*stride_col_dst + i;
+        dst_bf[idx] = __float2bfloat16_rn(__bfloat162float(dst_bf[idx]) + sum[j0/nwarps]);
+#else
         dst[ids_dst_shared[j]*stride_col_dst + i] += sum[j0/nwarps];
+#endif
     }
 }
 

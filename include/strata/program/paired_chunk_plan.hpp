@@ -9,12 +9,16 @@ namespace strata::program {
 
 // Leave the longer lane's suffix to its native continuation only when the two
 // prompt lengths differ materially and the independent reader can cover that suffix.
-inline int paired_short_first(std::array<int64_t, 2>& rows, int64_t peer_rows, int64_t max_suffix) {
+inline int paired_short_first(std::array<int64_t, 2>& rows, int64_t peer_rows, int64_t max_suffix, int64_t fill_cap = 0) {
     const int long_lane = rows[1] > rows[0] ? 1 : 0;
     const int64_t short_n = rows[1-long_lane], long_n = rows[long_lane];
     if (peer_rows < 2 || short_n < 4096 || long_n - short_n < std::max<int64_t>(4096, short_n / 3) ||
         peer_rows >= short_n || long_n - peer_rows > max_suffix) return -1;
-    rows[long_lane] = peer_rows;
+    int64_t take = peer_rows;
+    if (fill_cap > short_n + peer_rows) {
+        take = std::min(short_n - 1, fill_cap - short_n);
+    }
+    rows[long_lane] = take;
     return long_lane;
 }
 

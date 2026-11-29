@@ -2396,12 +2396,12 @@ int main(int argc, char** argv) {
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
+        o.spec = std::min(o.spec + 2, strata::kernels::kVerifyMaxT);   // kVerifyMaxT
     }
     // --lookup-chain (opt-in): the MTP keeps its windows; a lookup chained after its drafts may lengthen one by up to K
     if (o.lookup_chain > 0 && o.spec >= 2) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
-        o.spec = std::max(o.spec, std::min(o.mtp_max_t + o.lookup_chain, 8));   // kVerifyMaxT
+        o.spec = std::max(o.spec, std::min(o.mtp_max_t + o.lookup_chain, strata::kernels::kVerifyMaxT));   // kVerifyMaxT
     }
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
@@ -7172,7 +7172,7 @@ int main(int argc, char** argv) {
         if (batch_mtp) ver.set_batch_graph_limit(use_df2 ? 8 : 64);
         if (use_df2) ver.set_taps(df2.tap_layers());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr,
-                      batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, o.batch), err) ||
+                      batch_mtp ? std::min<int64_t>(strata::kernels::kVerifyMaxT, std::max<int64_t>(o.batch, (int64_t) o.batch * (1 + batch_df2_cap))) : std::max(o.spec, o.batch), err) ||
             (use_mtp && !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
@@ -7792,6 +7792,41 @@ int main(int argc, char** argv) {
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
+        struct PendingRefillBatch {
+            cudaEvent_t ev = nullptr;
+            std::vector<std::pair<int32_t, int32_t>> items;
+        };
+        struct QueuedRefillItem {
+            strata::core::ExpertCache* cache = nullptr;
+            const uint8_t* blob = nullptr;
+            int32_t key = -1;
+            int32_t slot = -1;
+            int64_t bytes = 0;
+        };
+        std::deque<PendingRefillBatch> pending_refill;
+        std::deque<QueuedRefillItem> pending_refill_queue;
+        auto submit_refill_batches = [&](size_t max_inflight) {
+            constexpr size_t kRefillBatch = 512;
+            while (!pending_refill_queue.empty() && pending_refill.size() < max_inflight) {
+                PendingRefillBatch batch;
+                const size_t take = std::min(kRefillBatch, pending_refill_queue.size());
+                batch.items.reserve(take);
+                std::string t_err;
+                for (size_t i = 0; i < take; ++i) {
+                    const auto q = pending_refill_queue.front();
+                    pending_refill_queue.pop_front();
+                    if (!q.cache->fill_slot(q.slot, q.blob, adapt_stream, t_err, q.bytes)) {
+                        std::fprintf(stderr, "strata: async refill chunk failed: %s\n", t_err.c_str());
+                        break;
+                    }
+                    batch.items.emplace_back(q.key, q.slot);
+                }
+                if (batch.items.empty()) break;
+                cudaEventCreateWithFlags(&batch.ev, cudaEventDisableTiming);
+                cudaEventRecord(batch.ev, adapt_stream);
+                pending_refill.push_back(std::move(batch));
+            }
+        };
         std::unique_ptr<strata::core::ExpertAudit> expert_audit;
         const char* audit_env = std::getenv("STRATA_EXPERT_AUDIT");
         if (audit_env && std::strcmp(audit_env, "1") == 0 && o.batch == 2 && srcp == &src &&
@@ -7811,6 +7846,39 @@ int main(int argc, char** argv) {
         };
         auto apply_pending = [&](bool wait) {
             if (peer.valid()) peer.apply_pending(wait);
+            if (!pending_refill.empty() || !pending_refill_queue.empty()) {
+                bool any_rf = false;
+                do {
+                    if (wait && pending_refill.size() < 2 && !pending_refill_queue.empty())
+                        submit_refill_batches(2);
+                    while (!pending_refill.empty()) {
+                        auto& b = pending_refill.front();
+                        if (wait) cudaEventSynchronize(b.ev);
+                        else if (cudaEventQuery(b.ev) != cudaSuccess) break;
+                        for (const auto& [key, slot] : b.items) {
+                            host_res[(size_t) key] = slot;
+                            drive.d.res_dirty_idx.push_back(key);
+                            if (expert_audit) expert_audit->assign(slot, key, true);
+                        }
+                        cudaEventDestroy(b.ev);
+                        pending_refill.pop_front();
+                        any_rf = true;
+                    }
+                    if (!wait) {
+                        if (!pending_refill_queue.empty() && pending_refill.size() < 2)
+                            submit_refill_batches(2);
+                        break;
+                    }
+                } while (!pending_refill.empty() || !pending_refill_queue.empty());
+                if (any_rf) {
+                    drive.d.res_dirty = true;
+                    xcache.publish_residency(host_res);
+                    if (res_upload() == cudaSuccess) {
+                        drive.d.res_dirty = false;
+                        drive.d.res_dirty_idx.clear();
+                    }
+                }
+            }
             if (pending.empty()) return;
             if (wait) cudaEventSynchronize(adapt_ev);
             else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
@@ -9051,9 +9119,9 @@ int main(int argc, char** argv) {
             drive.d.layers = 0;
             drive.d.experts = 0;
             drive.d.failed = false;
-            const bool update_maya = !prefill_borrowing && batch_maya_every > 0 && batch_maya_cap > 0;
-            // A batch swap becomes visible at the next full decode window, independent of DMA completion timing.
-            if (update_maya && !pending.empty()) {
+            const bool update_maya = !prefill_borrowing && batch_maya_every > 0 && batch_maya_cap > 0 && pending_refill.empty() && pending_refill_queue.empty();
+            // A batch swap becomes visible without stalling the decode pipeline when adapt_nowait() is active.
+            if (update_maya && !pending.empty() && !adapt_nowait()) {
                 const auto before = Clock::now();
                 apply_pending(true);
                 bt_maya_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - before).count();
@@ -9475,27 +9543,79 @@ int main(int argc, char** argv) {
                 if (ok) part.ledger_submitted += bytes;
                 return ok;
             };
-            const auto result = copy_route_refill(part.lent.size(), copy,
-                [&] { return part.cache->sync_queued(transfer_error); }, [&] { return stop_req.load(); });
-            if (result == RouteRefillResult::failed) {
-                refill_record(part, "completion_unknown", "paired_route_refill");
-                error = "could not refill all masked expert slots: " + transfer_error;
-                return false;
+            const char* async_rf_env = std::getenv("STRATA_PAIR_REFILL_ASYNC");
+            const bool async_rf = async_rf_env && async_rf_env[0] == '1' && !refill_blocking() && adapt_stream != nullptr && !stop_req.load();
+            bool selected = true;
+            if (async_rf) {
+                const char* sync_cap_env = std::getenv("STRATA_PAIR_REFILL_SYNC_SLOTS");
+                const size_t sync_cap = sync_cap_env ? (size_t) std::max(0, std::atoi(sync_cap_env)) : 128;
+                std::vector<size_t> order(part.lent.size());
+                for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+                std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                    const float ra = (size_t) plan.target[a] < routes.size() ? routes[(size_t) plan.target[a]] : 0.0f;
+                    const float rb = (size_t) plan.target[b] < routes.size() ? routes[(size_t) plan.target[b]] : 0.0f;
+                    return ra > rb;
+                });
+                const size_t n_sync = std::min(sync_cap, order.size());
+                for (size_t idx = 0; idx < n_sync; ++idx) {
+                    const size_t row = order[idx];
+                    const int32_t slot = part.lent[row].second;
+                    const int32_t key = plan.target[row];
+                    const int64_t bytes = layout.blob_bytes(key / g.n_expert);
+                    if (!part.cache->fill_slot(slot, stable[key], adapt_stream, transfer_error, bytes)) {
+                        error = "async paired route refill sync stage failed: " + transfer_error;
+                        return false;
+                    }
+                    part.ledger_submitted += bytes;
+                }
+                if (n_sync > 0) {
+                    cudaEvent_t ev0 = nullptr;
+                    cudaEventCreateWithFlags(&ev0, cudaEventDisableTiming);
+                    cudaEventRecord(ev0, adapt_stream);
+                    cudaEventSynchronize(ev0);
+                    cudaEventDestroy(ev0);
+                    for (size_t idx = 0; idx < n_sync; ++idx) {
+                        const size_t row = order[idx];
+                        const int32_t slot = part.lent[row].second;
+                        const int32_t key = plan.target[row];
+                        host_res[(size_t) key] = slot;
+                        if (expert_audit) expert_audit->assign(slot, key, true);
+                    }
+                }
+                if (res_upload() != cudaSuccess || !part.cache->publish_residency(host_res)) {
+                    error = "could not publish sync expert slot ownership";
+                    return false;
+                }
+                for (size_t idx = n_sync; idx < order.size(); ++idx) {
+                    const size_t row = order[idx];
+                    const int32_t slot = part.lent[row].second;
+                    const int32_t key = plan.target[row];
+                    const int64_t bytes = layout.blob_bytes(key / g.n_expert);
+                    pending_refill_queue.push_back(QueuedRefillItem{part.cache, stable[key], key, slot, bytes});
+                    part.ledger_submitted += bytes;
+                }
+                submit_refill_batches(2);
+            } else {
+                const auto result = copy_route_refill(part.lent.size(), copy,
+                    [&] { return part.cache->sync_queued(transfer_error); }, [&] { return stop_req.load(); });
+                if (result == RouteRefillResult::failed) {
+                    refill_record(part, "completion_unknown", "paired_route_refill");
+                    error = "could not refill all masked expert slots: " + transfer_error;
+                    return false;
+                }
+                selected = result == RouteRefillResult::selected;
+                for (size_t row = 0; row < part.lent.size(); ++row) {
+                    const auto [old, slot] = part.lent[row];
+                    host_res[selected ? plan.target[row] : old] = slot;
+                }
+                if (res_upload() != cudaSuccess || !part.cache->publish_residency(host_res)) {
+                    error = "could not publish completed expert slot ownership";
+                    return false;
+                }
+                if (expert_audit && selected)
+                    for (size_t row = 0; row < part.lent.size(); ++row)
+                        expert_audit->assign(part.lent[row].second, plan.target[row], true);
             }
-            const bool selected = result == RouteRefillResult::selected;
-            for (size_t row = 0; row < part.lent.size(); ++row) {
-                const auto [old, slot] = part.lent[row];
-                host_res[selected ? plan.target[row] : old] = slot;
-            }
-            // host_res's allocation is captured by the pool, prefill and verifier. Update it in place, then
-            // publish the complete lookup to captured graphs and the cache's independently owned CPU map.
-            if (res_upload() != cudaSuccess || !part.cache->publish_residency(host_res)) {
-                error = "could not publish completed expert slot ownership";
-                return false;
-            }
-            if (expert_audit && selected)
-                for (size_t row = 0; row < part.lent.size(); ++row)
-                    expert_audit->assign(part.lent[row].second, plan.target[row], true);
             refill_record(part, "complete", selected ? "paired_route_refill" : "paired_route_refill_restored");
             part.lent.clear();
             part.lent_chunk = 0;
@@ -9627,6 +9747,7 @@ int main(int argc, char** argv) {
         // participant's own cache, and marking only that participant's own layers
         auto lend = [&](int64_t tokens, std::string& e) -> bool {
             strata::prefill::LedgerScope scope(pf_ledger, "prefill lend and relayout");
+            if (!pending_refill.empty() || !pending_refill_queue.empty()) apply_pending(true);
             if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
             const auto t_ln = Clock::now();
             // what this segment needs, capped by the configured chunk: a request lends only what its own
@@ -9835,8 +9956,13 @@ int main(int argc, char** argv) {
                 if (!valid || std::equal(prompts[0].begin(), prompts[0].begin() + std::min(useful[0], useful[1]),
                                          prompts[1].begin())) { skip(); continue; }
                 const int64_t max_suffix = 65536;
+                static const bool peer_fill = [] {
+                    const char* v = std::getenv("STRATA_BATCH_SHORT_PEER_FILL");
+                    return v && v[0] == '1';
+                }();
                 const int long_lane = (suffix_reader && exact_cuts && pair_taps)
-                    ? strata::program::paired_short_first(useful, short_peer_rows, max_suffix) : -1;
+                    ? strata::program::paired_short_first(useful, short_peer_rows, max_suffix,
+                                                          peer_fill ? o.prefill_chunk : 0) : -1;
                 std::shared_ptr<strata::prefill::PromptSuffix> suffix;
                 if (long_lane >= 0) {
                     const int64_t end = std::min(count[long_lane] - 1, useful[long_lane] + max_suffix);
@@ -9862,8 +9988,34 @@ int main(int argc, char** argv) {
                 if (pair_prompt_tail && (pair_route_refill || short_place || (pair_prompt_cap && src.exchange_capacity() > 0)))
                     prompt_routes.resize((size_t) g.n_layers * g.n_expert);
                 bool ok = lend(total, err);
-                const auto ends = ok ? strata::program::paired_chunk_plan(useful, cuts, sp.chunk())
-                                     : std::vector<std::array<int64_t, 2>>{};
+                auto ends = ok ? strata::program::paired_chunk_plan(useful, cuts, sp.chunk())
+                               : std::vector<std::array<int64_t, 2>>{};
+                static const bool pair_chunk1_small = [] {
+                    const char* v = std::getenv("STRATA_PAIR_CHUNK1_SMALL");
+                    return v && v[0] == '1';
+                }();
+                if (pair_chunk1_small && ends.size() == 2) {
+                    const int64_t cap = sp.chunk();
+                    const int64_t tot = useful[0] + useful[1];
+                    if (tot > cap && tot < 2 * cap) {
+                        // Maximize chunk 2 up to cap (its PLE overlaps 100% with chunk 1 GPU layers 1..47)
+                        // so chunk 1 (which blocks Layer 1 on SSD PLE) has as few tokens as possible.
+                        const int64_t c1_tot = std::max<int64_t>(16384, tot - cap);
+                        int64_t c1_0 = std::clamp<int64_t>((int64_t) ((double) c1_tot * useful[0] / (double) tot), 1, useful[0] - 1);
+                        int64_t c1_1 = std::clamp<int64_t>(c1_tot - c1_0, 1, useful[1] - 1);
+                        // Respect any exact cut lying between c1 and ends[0]
+                        bool cut_conflict = false;
+                        for (int lane = 0; lane < 2; ++lane) {
+                            const int64_t c1_l = lane == 0 ? c1_0 : c1_1;
+                            for (int64_t ct : cuts[lane]) {
+                                if (ct > c1_l && ct < useful[lane]) cut_conflict = true;
+                            }
+                        }
+                        if (!cut_conflict && (c1_0 + c1_1) <= cap && ((useful[0] - c1_0) + (useful[1] - c1_1)) <= cap) {
+                            ends[0] = {c1_0, c1_1};
+                        }
+                    }
+                }
                 if (ok && ends.empty()) {
                     if (!refill(err, "paired_layout_declined")) { std::printf("ERR BPAIR refill: %s\n", err.c_str()); return 1; }
                     skip();
@@ -11185,8 +11337,22 @@ int main(int argc, char** argv) {
                 }
                 if (!prepared_suffix && lookahead && stages.empty() && b0 - a0 > C)
                     return sp.run(ids.data() + a0, b0 - a0, a0, e, between);
+                int64_t cont_step = C;
+                if (b0 - a0 > C) {
+                    static const bool balance_cont = [] {
+                        const char* v = std::getenv("STRATA_PREFILL_BALANCE_CHUNKS");
+                        return v && v[0] == '1';
+                    }();
+                    if (balance_cont) {
+                        const int64_t nc = (b0 - a0 + C - 1) / C;
+                        const int64_t last = (b0 - a0) - (nc - 1) * C;
+                        if (last >= strata::prefill::Prefill::stream_all_min_tokens()) {
+                            cont_step = (b0 - a0 + nc - 1) / nc;
+                        }
+                    }
+                }
                 for (int64_t q = a0; q < b0;) {
-                    const int64_t r = std::min(b0, q + C);
+                    const int64_t r = std::min(b0, q + cont_step);
                     const auto tq = Clock::now();
                     if (prepared_suffix) {
                         while (prepared_suffix->pending(q, r-q) && batch_on()) {
@@ -11450,8 +11616,8 @@ int main(int argc, char** argv) {
             bool first_window = true;
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
             int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
-            int64_t t2_rej[8] = {}, t2_hit[8] = {};   // STRATA_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
-            int64_t dp_tested[8] = {}, dp_ok[8] = {};   // STRATA_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
+            int64_t t2_rej[strata::kernels::kVerifyMaxT] = {}, t2_hit[strata::kernels::kVerifyMaxT] = {};   // STRATA_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
+            int64_t dp_tested[strata::kernels::kVerifyMaxT] = {}, dp_ok[strata::kernels::kVerifyMaxT] = {};   // STRATA_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
             std::vector<int32_t> cbuf((size_t) S, 0), ctail;
             strata::spec::PromptLookupSource lookup_src(sfx);
             static const bool chain_fixed = std::getenv("STRATA_LOOKUP_CHAIN_FIXED") != nullptr;   // no policy gate
@@ -11512,8 +11678,8 @@ int main(int argc, char** argv) {
                 struct PW {
                     int T = 0, seq = 0;
                     int64_t p = 0;
-                    int32_t tok[8] = {};
-                    float prob[8] = {};    // prob[i]: the drafter's probability of tok[i + 1]
+                    int32_t tok[strata::kernels::kVerifyMaxT] = {};
+                    float prob[strata::kernels::kVerifyMaxT] = {};    // prob[i]: the drafter's probability of tok[i + 1]
                     float p_on = 0.0f;     // the chain's estimate that the window before is accepted whole, tok[0] its bonus
                     bool ready = false, launched = false, finished = false, committed = false, s1 = false, s1_done = false;
                     bool spec = false;     // launched speculatively (behind the window before, ahead of its verdict)

@@ -245,8 +245,10 @@ __global__ void __launch_bounds__(128) nvfp4_group_round_activations(
     const int32_t* starts, const int32_t* groups, const int32_t* tokens,
     const float* x, int n, float* rounded) {
     if (*groups <= 0) return;
-    const int e = threadIdx.x, t = blockIdx.x;
-    const int used = e < starts[*groups] && tokens[e] == t;
+    const int t = blockIdx.x, n_ent = starts[*groups];
+    int used = 0;
+    for (int e = threadIdx.x; e < n_ent; e += blockDim.x)
+        if (tokens[e] == t) used = 1;
     if (!__syncthreads_or(used)) return;
     for (int i = threadIdx.x * 2; i < n; i += 2 * blockDim.x) {
         const size_t offset = (size_t) t * n + i;

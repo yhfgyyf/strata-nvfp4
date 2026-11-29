@@ -391,7 +391,7 @@ __global__ void doorbell_publish_compact_kernel(const float* __restrict__ x, con
 void doorbell_publish_compact(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert,
                               int n_tokens, int n_embd, int k, float* x_out, int32_t* ids_out,
                               uint32_t* d_seq, uint32_t ring, void* stream) {
-    if (n_tokens <= 0 || n_tokens > 8 || k <= 0) {
+    if (n_tokens <= 0 || n_tokens > 16 || k <= 0) {
         std::fprintf(stderr, "doorbell_publish_compact: unsupported token window\n"); std::exit(1);
     }
     doorbell_publish_compact_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(

@@ -525,6 +525,77 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             }
         }
     }
+#elif defined(TURING_MMA_AVAILABLE) && defined(STRATA_MMQ_NVFP4_FP8)
+    // Unlocked SM89 FP8 E4M3 -> FP32 QMMA.16832 with K=64 double-QMMA accumulation & pipelined scheduling
+    typedef tile<16, 8, int> tile_A_8;
+    typedef tile< 8, 8, int> tile_B_8;
+    typedef tile<16, 8, float> tile_C_f;
+
+    constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
+    constexpr int ntx           = rows_per_warp/tile_C_f::I;
+
+    y += (threadIdx.y % ntx) * (tile_C_f::J*MMQ_TILE_Y_K);
+
+    const int   * x_qs = (const int   *) x;
+    const float * x_df = (const float *) x_qs + MMQ_TILE_NE_K*2;
+    const int   * y_qs = (const int   *) y + 4;
+    const float * y_df = (const float *) y;
+
+    const int i0 = (threadIdx.y / ntx) * (ntx*tile_A_8::I);
+
+    tile_A_8 A[ntx][4];
+    float   dA[ntx][tile_C_f::ne/2][2];
+
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
+            const int k0 = k00 + k01;
+            load_ldmatrix(A[n][k01/8], x_qs + (i0 + n*tile_A_8::I)*sram_stride + k0, sram_stride);
+        }
+#pragma unroll
+        for (int l = 0; l < tile_C_f::ne/2; ++l) {
+            const int i = i0 + n*tile_A_8::I + tile_C_f::get_i(2*l);
+            dA[n][l][0] = x_df[i*sram_stride + (k00 +  0)/4];
+            dA[n][l][1] = x_df[i*sram_stride + (k00 + 16)/4];
+        }
+    }
+
+#pragma unroll
+    for (int k64 = 0; k64 < 2; ++k64) {
+        const int k01 = k64 * 16;
+        constexpr int jstep = ntx * tile_C_f::J;
+        constexpr int nj = J / jstep;
+#pragma unroll
+        for (int ji = 0; ji < nj; ++ji) {
+            const int j0 = ji * jstep;
+            tile_B_8 B0, B1;
+            load_generic(B0, y_qs + j0*MMQ_TILE_Y_K + (k01 + 0), MMQ_TILE_Y_K);
+            load_generic(B1, y_qs + j0*MMQ_TILE_Y_K + (k01 + 8), MMQ_TILE_Y_K);
+            const float dB0 = y_df[(j0 + tile_C_f::get_j(0))*MMQ_TILE_Y_K + k64*2];
+            const float dB1 = y_df[(j0 + tile_C_f::get_j(1))*MMQ_TILE_Y_K + k64*2];
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+                asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                    : "r"(A[n][k64*2 + 0].x[0]), "r"(A[n][k64*2 + 0].x[1]), "r"(A[n][k64*2 + 0].x[2]), "r"(A[n][k64*2 + 0].x[3]),
+                      "r"(B0.x[0]), "r"(B0.x[1]));
+                asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                    : "r"(A[n][k64*2 + 1].x[0]), "r"(A[n][k64*2 + 1].x[1]), "r"(A[n][k64*2 + 1].x[2]), "r"(A[n][k64*2 + 1].x[3]),
+                      "r"(B1.x[0]), "r"(B1.x[1]));
+#endif
+                const int base_idx = (j0/tile_C_f::J + n) * 4;
+                sum[base_idx + 0] = fmaf(c0, dA[n][0][k64] * dB0, sum[base_idx + 0]);
+                sum[base_idx + 1] = fmaf(c1, dA[n][0][k64] * dB1, sum[base_idx + 1]);
+                sum[base_idx + 2] = fmaf(c2, dA[n][1][k64] * dB0, sum[base_idx + 2]);
+                sum[base_idx + 3] = fmaf(c3, dA[n][1][k64] * dB1, sum[base_idx + 3]);
+            }
+        }
+    }
 #elif defined(TURING_MMA_AVAILABLE)
 
     typedef tile<16, 4, int> tile_A;

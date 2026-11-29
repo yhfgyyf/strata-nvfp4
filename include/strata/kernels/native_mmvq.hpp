@@ -121,6 +121,11 @@ bool native_q8_0_packed_eligible(int n_in, int n_out);
 void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out);
 void native_q8_0_packed_register(const void* gguf_weights, const void* packed, int n_in, int n_out);
 void native_q8_0_packed_unregister(const void* gguf_weights);
+// STRATA_Q8_K32_INPLACE=1: in-place 544-byte [N/16, K/32] coalesced K32 Tensor Core layout (0 extra VRAM).
+bool native_q8_0_k32_inplace_enabled();
+bool native_q8_0_k32_repack_inplace(void* dev_weights, int n_in, int n_out);
+void native_q8_0_k32_unregister(const void* dev_weights);
+bool native_q8_0_k32_is_registered(const void* dev_weights);
 
 /// STRATA_Q6_PACKED=1 (opt-in): a packed copy of a Q6_K matrix (the output heads) - the same bytes as ql / qh /
 /// scales / d planes - that native_q6_k_mmvq calls on `weights` read instead (bitwise equal outputs). The copy is

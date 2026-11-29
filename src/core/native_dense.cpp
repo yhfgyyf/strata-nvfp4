@@ -184,7 +184,7 @@ bool NativeDense::keep_unquantized_ple_key(const std::string& pack_dir, std::set
 NativeDense::~NativeDense() {
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
     if (scratch_) cudaFree(scratch_);
-    for (void* p : weights_) cudaFree(p);
+    for (void* p : weights_) { strata::kernels::native_q8_0_k32_unregister(p); cudaFree(p); }
 }
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
@@ -324,6 +324,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 });
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
+                }
+                if (tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" && !packed &&
+                    strata::kernels::native_q8_0_k32_inplace_enabled() &&
+                    (ref.ne1 % 16 == 0) && (ref.ne0 % 32 == 0)) {
+                    if (!strata::kernels::native_q8_0_k32_repack_inplace(data.get(), (int) ref.ne0, (int) ref.ne1)) {
+                        err = "native dense K32 repack failed: " + tensor.name; return false;
+                    }
                 }
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed)});
             }

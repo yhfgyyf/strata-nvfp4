@@ -3645,7 +3645,7 @@ void native_expert_grouped_a16(const NativeExpertLayout& L, const unsigned long 
                                (backend == 2 && (async_gu == 1 || (async_gu >= 2 && async_shape) ||
                                                 (async_gu == 3 && cap_entries == 80)));
         // T3 occurs when the paired verifier has unequal remaining rows across its two slots.
-        const bool decode_shape = cap_groups == cap_entries && (async_shape || cap_entries == 30 || cap_entries == 80);
+        const bool decode_shape = cap_groups == cap_entries && cap_entries >= 10 && cap_entries <= 160 && (cap_entries % 10 == 0);
         const bool native_panels = L.n_embd == 2560 && L.n_ff == 640 &&
             L.gu_row == (2560 / 64) * sizeof(block_nvfp4) && L.d_row == (640 / 64) * sizeof(block_nvfp4);
         const bool custom_shape = backend == 2 && decode_sm89 && decode_shape;

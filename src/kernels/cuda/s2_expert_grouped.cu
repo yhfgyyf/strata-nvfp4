@@ -785,7 +785,7 @@ namespace {
 // arithmetic is `row_dot_s2_q8`'s, chunk by chunk in the same lane order, so every entry is bitwise the per-entry
 // hit kernel's.
 constexpr int GU_CHUNKS = (H / 32 + 31) / 32;   // 3: chunks of a gate/up row per lane (80 chunks / 32 lanes)
-constexpr int GMAX = 8;                          // entries per group (tokens routed to one expert in a window)
+constexpr int GMAX = 16;                         // entries per group (tokens routed to one expert in a window)
 // a group holds one entry per token of the window routed to its expert, and the kernels below keep at
 // most GMAX of them (`min(..., GMAX)`): a longer window would drop entries without a word.
 static_assert(GMAX >= kVerifyMaxT, "a verify window's group can exceed GMAX entries");
@@ -955,18 +955,19 @@ __global__ void __launch_bounds__(256) gu_grouped_t_kernel(const unsigned long l
                                                            const float* __restrict__ x_scales,
                                                            float* __restrict__ gate_up, int cap_entries) {
     constexpr int NC = H / 32;
-    __shared__ int xs_w[8 * GMAX * NC];          // 20 KB: word j of entry k's chunk c at [j][k * NC + c]
-    __shared__ int2 xs_dh[GMAX * NC];            // 5 KB: (dx as bits, hx)
+    constexpr int GMAX_T = 8;
+    __shared__ int xs_w[8 * GMAX_T * NC];        // 20 KB: word j of entry k's chunk c at [j][k * NC + c]
+    __shared__ int2 xs_dh[GMAX_T * NC];          // 5 KB: (dx as bits, hx)
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
-    const int e0 = grp_start[g], ne = min(grp_start[g + 1] - e0, GMAX);
+    const int e0 = grp_start[g], ne = min(grp_start[g + 1] - e0, GMAX_T);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     for (int i = t; i < ne * NC; i += blockDim.x) {
         const int k = i / NC, c = i - k * NC;
         const int tok = ent_tok[e0 + k];
         const uint8_t* xb = x_q8_0 + (size_t) tok * (size_t) NC * 34 + (size_t) c * 34;
         const float dx = x_scales ? x_scales[(size_t) tok * NC + c] : f16_ld(xb);
-        stage_chunk<GMAX * NC>(xb, dx, xs_w, xs_dh, i);
+        stage_chunk<GMAX_T * NC>(xb, dx, xs_w, xs_dh, i);
     }
     __syncthreads();
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
@@ -996,7 +997,7 @@ __global__ void __launch_bounds__(256) gu_grouped_t_kernel(const unsigned long l
                 const int at = k * NC + c;
                 int X[8];
 #pragma unroll
-                for (int j = 0; j < 8; ++j) X[j] = xs_w[j * (GMAX * NC) + at];
+                for (int j = 0; j < 8; ++j) X[j] = xs_w[j * (GMAX_T * NC) + at];
                 const int2 dh = xs_dh[at];
                 const float dx = __int_as_float(dh.x);
                 acc0 += dw0[q] * dx * (float) (chunk_s(m0[q], X) - dh.y);
@@ -1021,17 +1022,18 @@ __global__ void __launch_bounds__(256) down_grouped_t_kernel(const unsigned long
                                                              const float* __restrict__ h_scales,
                                                              float* __restrict__ out) {
     constexpr int NC = FF / 32;
-    __shared__ int hs_w[8 * GMAX * NC];
-    __shared__ int2 hs_dh[GMAX * NC];
+    constexpr int GMAX_T = 8;
+    __shared__ int hs_w[8 * GMAX_T * NC];
+    __shared__ int2 hs_dh[GMAX_T * NC];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
-    const int e0 = grp_start[g], ne = min(grp_start[g + 1] - e0, GMAX);
+    const int e0 = grp_start[g], ne = min(grp_start[g + 1] - e0, GMAX_T);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     for (int i = t; i < ne * NC; i += blockDim.x) {
         const int k = i / NC, c = i - k * NC;
         const uint8_t* xb = h_q8_0 + (size_t) (e0 + k) * (size_t) NC * 34 + (size_t) c * 34;
         const float dx = h_scales ? h_scales[(size_t) (e0 + k) * NC + c] : f16_ld(xb);
-        stage_chunk<GMAX * NC>(xb, dx, hs_w, hs_dh, i);
+        stage_chunk<GMAX_T * NC>(xb, dx, hs_w, hs_dh, i);
     }
     __syncthreads();
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
@@ -1055,7 +1057,7 @@ __global__ void __launch_bounds__(256) down_grouped_t_kernel(const unsigned long
                 const int at = k * NC + c;
                 int X[8];
 #pragma unroll
-                for (int j = 0; j < 8; ++j) X[j] = hs_w[j * (GMAX * NC) + at];
+                for (int j = 0; j < 8; ++j) X[j] = hs_w[j * (GMAX_T * NC) + at];
                 const int2 dh = hs_dh[at];
                 const float dx = __int_as_float(dh.x);
                 acc0 += dw0 * dx * (float) (chunk_s(m0, X) - dh.y);
