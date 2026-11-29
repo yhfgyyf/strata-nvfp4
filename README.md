@@ -8,7 +8,7 @@ Built on [Strata](https://github.com/Niko1221/Strata), with NVFP4 expert storage
 
 ## Model
 
-**NVIDIA Qwen3.8-Flash-Next-NVFP4** has 48 layers, 512 experts per layer and 10 active experts per token. Its n-gram/PLE table is stored in FP8 and read from the original checkpoint at runtime. The main model uses native NVFP4 data rather than GGUF weights.
+**NVIDIA Qwen3.8-Flash-Next-NVFP4** has 48 layers, 512 experts per layer and 10 active experts per token. Its n-gram/PLE table is stored in FP8 and read from the original checkpoint at runtime. With DFlash2, the engine can also read all 24,576 experts directly from nine ModelOpt safetensors shards. It arranges the original 4-bit codes and scales in memory as it loads them.
 
 - [Hugging Face: nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)
 - [ModelScope: nv-community/Qwen3.8-Flash-Next-NVFP4](https://modelscope.cn/models/nv-community/Qwen3.8-Flash-Next-NVFP4)
@@ -18,12 +18,12 @@ The installer pins NVIDIA revision `fc694b54fb0174e0913e6adf86691ef85a4ead47`. D
 | Files | Size |
 |---|---:|
 | Complete checkpoint download | 132.73GB (123.62GiB) |
-| Generated NVFP4 expert weights, `experts.bin` | 67.95GB (63.28GiB) |
-| Generated dense weights, `dense.bin` | 6.58GB (6.12GiB) |
-| Original FP8 PLE/MTP checkpoint file, retained at runtime | 53.72GB (50.03GiB) |
-| Generated MTP and image weights | About 1.73GB |
+| NVFP4 expert export for packed installations, `experts.bin` | 67.95GB (63.28GiB) |
+| Dense export for packed installations, `dense.bin` | 6.58GB (6.12GiB) |
+| Original FP8 PLE/MTP file, included in the checkpoint | 53.72GB (50.03GiB) |
+| MTP and image exports for packed installations | About 1.73GB |
 
-GB is decimal; GiB is binary. Generated data is additional to the download. Allow about **230GB of free disk space** for both, dependencies and the build.
+GB is decimal and GiB is binary. Allow about **230GB of free disk space** for a fresh packed installation, including the checkpoint, dependencies and build. Direct loading with `--raw-dflash2` skips the two main weight exports (about 74.5GB combined) and uses a separately supplied DFlash2 draft pack.
 
 **Weight size affects speed.** At a fixed VRAM budget, larger expert weights mean fewer experts can stay on the GPU. More cache misses require PCIe transfers or CPU computation, which can sharply reduce both prefill and decode throughput. Download size is not GPU memory usage: PLE is memory-mapped on the host, while dense weights, KV cache and working buffers also share the GPU budget.
 
@@ -68,6 +68,18 @@ Rates are tokens/s. The two-slot column is the current default with RAM exchange
 
 These are separate configuration runs, not an isolated test of request slots. In the matched two-slot rotation comparison, 32K decode increased by 5.5% relative to the surrounding controls; the 8K/128K differences were smaller than control drift. Prefill was essentially unchanged. The October 12 table uses six-sample medians; this table uses three-run means. See [measurement conditions](docs/PERFORMANCE.md#256k-context-comparison).
 
+### Two concurrent requests with DFlash2
+
+On November 29, 2026, the C16 build ran one cold pair after model load and two warm pairs on the 48GB RTX 4090. Each pair submitted two requests together with zero prefix reuse and a 256-token output limit. This run used the original checkpoint, W4A8 prefill, W4A16 decode, a prefill chunk of 32768, two request slots and a 256K context limit. [Measured C16 source](https://github.com/yhfgyyf/strata-nvfp4/commit/5b8593fbca8a7e19552c84138a954e91701d319b)
+
+| Pair | Input tokens (A / B) | Prefill (A / B, tokens/s) | Decode (A / B, tokens/s) |
+|---|---:|---:|---:|
+| Cold | 28,542 / 16,880 | 2,771.2 / 3,743.6 | 110.9 / 69.5 |
+| Warm, similar lengths | 28,032 / 28,400 | 2,880.2 / 2,877.8 | 77.6 / 77.9 |
+| Warm, different lengths | 41,835 / 30,301 | 2,757.5 / 4,849.2 | 116.5 / 69.0 |
+
+Each rate belongs to one request. Prefill uses wall time to the first streamed token. Decode uses the remaining output tokens and the time from that token until the stream closed.
+
 ## Install
 
 Linux x86-64, Python 3.12+, a C++ compiler and CUDA Toolkit are required. See [INSTALL.md](docs/INSTALL.md) for prerequisites and separate model/data directories.
@@ -90,7 +102,14 @@ With an existing checkpoint:
 ./setup.sh --skip-download --model-dir /path/to/Qwen3.8-Flash-Next-NVFP4 --start
 ```
 
-Setup compiles the engine, verifies the checkpoint and generates expert/dense data, indexes, the tokenizer, MTP and image encoder data. Keep the original model directory: PLE reads `model-fp8-mtp-ple.safetensors` directly.
+The commands above use the default packed runtime. To read the experts, dense layers and PLE directly from an existing checkpoint, pass a compatible DFlash2 draft pack to `--raw-dflash2`.
+
+```bash
+./setup.sh --skip-download --model-dir /path/to/Qwen3.8-Flash-Next-NVFP4 \
+  --raw-dflash2 /path/to/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack --start
+```
+
+Keep the original checkpoint directory. The direct loader uses its tensor indexes to find the source shards on every start. To keep both installations, give the new configuration a separate filename with `--config`. See [direct-loading setup](docs/INSTALL.md#running-from-the-original-nvfp4-checkpoint-with-dflash2).
 
 To install through a coding assistant, give it this instruction:
 
@@ -164,6 +183,11 @@ The installer writes `strata.json`. Data directories, port, context and request 
 See [CHANGES.md](docs/CHANGES.md) for the source and script entry points.
 
 ## Changelog
+
+### 2026-11-29
+
+- Add direct loading of ModelOpt expert, dense and PLE weights with a DFlash2 draft pack.
+- Add paired prefill for two long requests and optional host-memory locking for resident PLE rows.
 
 ### 2026-10-14
 
