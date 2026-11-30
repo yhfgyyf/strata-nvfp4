@@ -12,6 +12,7 @@ C17 配置直读 NVIDIA 原始模型，并使用 DFlash2 推测解码。服务�
 
 - [Hugging Face：nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)
 - [ModelScope：nv-community/Qwen3.8-Flash-Next-NVFP4](https://modelscope.cn/models/nv-community/Qwen3.8-Flash-Next-NVFP4)
+- [DFlash2 草稿模型包（Strata v0.2.16 Release，Apache-2.0）](https://github.com/Niko1221/Strata/releases/download/v0.2.16/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack) — `qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack`（`339.69 MB`，SHA-256 `4df2e5ab2b47c064afbe662e16e4f06569877125c2d0e2123a4ac755266c664c`），由 Strata 基于 [incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) 微调并打包（[ModelScope](https://modelscope.cn/models/incoai/Qwen3.8-Flash-Next-DFlash2) 上仅有上游 safetensors 权重，不含 `.pack` 文件）
 
 Hugging Face 按仓库清单记录的提交下载，ModelScope 从镜像的 `master` 分支下载。两种来源以及通过 `--skip-download` 指定的已有模型，都会按同一份清单校验模型文件。[模型文件清单](data/checkpoint-manifest.json)
 

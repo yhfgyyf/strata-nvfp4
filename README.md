@@ -12,6 +12,7 @@ The C17 configuration loads the original NVIDIA checkpoint directly and uses DFl
 
 - [Hugging Face: nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)
 - [ModelScope: nv-community/Qwen3.8-Flash-Next-NVFP4](https://modelscope.cn/models/nv-community/Qwen3.8-Flash-Next-NVFP4)
+- [DFlash2 draft pack (Strata v0.2.16 release, Apache-2.0)](https://github.com/Niko1221/Strata/releases/download/v0.2.16/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack) — `qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack` (`339.69 MB`, SHA-256 `4df2e5ab2b47c064afbe662e16e4f06569877125c2d0e2123a4ac755266c664c`), Strata-tuned and packed from [incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) ([ModelScope](https://modelscope.cn/models/incoai/Qwen3.8-Flash-Next-DFlash2) carries the upstream safetensors weights, not the `.pack` file)
 
 Hugging Face downloads use the revision in the repository manifest. ModelScope downloads use the mirror's `master` branch. Setup verifies the model files against the same manifest for both sources and for existing checkpoints supplied with `--skip-download`. [Checkpoint manifest](data/checkpoint-manifest.json)
 
